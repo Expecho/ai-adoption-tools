@@ -15,6 +15,9 @@ src/backlog-reports/story_config.py        story selection config (area paths, c
 src/backlog-reports/stories.schema.json    JSON Schema for that config
 src/backlog-reports/stories.example.json   example (copy to stories.json, which is git-ignored)
 src/backlog-reports/test_ado_story_report.py unit tests (python -m unittest, run from src/backlog-reports)
+src/harness-assessment/harness_assessment.py   assess the agentic harness of a repository with headless Claude and a skill
+src/harness-assessment/plugin/                 Claude Code plugin holding the `assess` skill (rubric and instructions)
+src/harness-assessment/test_harness_assessment.py unit tests (python -m unittest, run from src/harness-assessment)
 ```
 
 ### `ai_pr_report.py`
@@ -120,3 +123,26 @@ By default every story of the type that reached `Done` in the period is used. A 
 The report header lists the active selection. `--since` still controls the done date.
 
 Authentication uses your Azure CLI login (`az login`). A login can span several Entra tenants and only one backs the organization, so the tool tries each tenant until Azure DevOps accepts one (`--tenant` pins it). Alternatively set a personal access token in `ADO_PAT`. State histories are cached in `.cache/`. The report contains story titles and is git-ignored.
+
+### `harness_assessment.py` (agentic harness of a repository)
+
+Takes the path of a repository (Windows, macOS or Linux; `~` is expanded) and assesses how well it is set up for AI coding agents. It runs headless Claude (`claude -p`) inside that repository with the `assess` skill from `plugin/skills/assess/SKILL.md`, loaded for this run only with `--plugin-dir` and invoked explicitly as `/harness-assessment:assess <path>`. The skill returns a structured assessment (enforced with `--json-schema`), which the script renders as one self-contained HTML file, optionally also JSON.
+
+The report contains:
+
+- a verdict, an overall maturity score (1-5) and the gate status
+- a score per pillar with checkable indicators (met / partial / absent / unknown, with evidence): agent instructions, build and verify, feedback speed, deterministic gates, docs and discoverability, security and governance (gate), agent extensions / supply chain (gate), observability
+- the standard agentic workflow (work item to retro) and which steps the repository supports
+- a timeline of harness milestones taken from git history
+- strengths, gaps and prioritised recommendations
+
+The two gate pillars cap the overall score at 3.0 while either scores 2 or lower. Indicators that cannot be read from the repository (branch protection, CI timings, flaky tests, issue quality) are reported as unknown, not guessed.
+
+```sh
+python src/harness-assessment/harness_assessment.py C:\Sources\my-repo
+python src/harness-assessment/harness_assessment.py ~/src/my-repo --out my-repo.html --json my-repo.json
+python src/harness-assessment/harness_assessment.py ~/src/my-repo --model sonnet
+python src/harness-assessment/harness_assessment.py ~/src/my-repo --from-json my-repo.json   # re-render without calling Claude
+```
+
+The assessment is read-only: the run is allowed Read, Glob, Grep and read-only `git` commands, with Edit, Write and web tools denied. It starts with `--setting-sources user`, so hooks and settings of the assessed repository are not executed. A run takes several minutes and costs a few dollars on a large repository. Reports describe private repositories and are git-ignored (`harness-assessment-*.html`, `.json`).

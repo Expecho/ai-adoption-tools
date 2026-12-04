@@ -1,0 +1,5 @@
+{
+  "name": "harness-assessment",
+  "version": "0.1.0",
+  "description": "Assess the agentic harness of a repository (instructions, verification, gates, docs, security, extensions, observability)."
+}
