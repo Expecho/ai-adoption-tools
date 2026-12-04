@@ -49,6 +49,44 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(len(a["workflow"]["steps"]), len(ha.WORKFLOW_STEPS))
 
 
+class ExtensionsRuleTests(unittest.TestCase):
+    INV = {"skills": [{"name": "s"}], "commands": [], "agents": [], "mcp_servers": [], "tools": []}
+
+    def conds(self, **st):
+        base = {f"E{i}": "met" for i in range(1, 8)}
+        base.update(st)
+        return [{"indicator": f"{k} thing", "status": v, "evidence": ""} for k, v in base.items()]
+
+    def score(self, **st):
+        return ha.derive_extensions_score(self.conds(**st), self.INV)[0]
+
+    def test_ladder(self):
+        self.assertEqual(self.score(), 5)
+        self.assertEqual(self.score(E7="absent"), 4)
+        self.assertEqual(self.score(E4="absent"), 3)
+        self.assertEqual(self.score(E3="partial"), 2)  # a partial pin is not a pass
+        self.assertEqual(self.score(E2="absent"), 2)
+        self.assertEqual(self.score(E1="absent"), 1)
+
+    def test_unknown_is_lenient_for_e1_to_e3_only(self):
+        self.assertEqual(self.score(E2="unknown"), 5)
+        self.assertEqual(self.score(E4="unknown"), 3)
+
+    def test_nothing_in_use_passes(self):
+        empty = {k: [] for k in ("skills", "commands", "agents", "mcp_servers", "tools")}
+        self.assertEqual(ha.derive_extensions_score(self.conds(E1="absent"), empty)[0], 4)
+
+    def test_incomplete_conditions_keep_model_score(self):
+        self.assertIsNone(ha.derive_extensions_score(self.conds()[:3], self.INV))
+
+    def test_normalize_overrides_model_score(self):
+        data = {"inventory": {"skills": [{"name": "s", "location": "x"}]},
+                "pillars": [{"id": "extensions", "score": 3, "summary": "x", "indicators": self.conds(E3="partial")}]}
+        p = next(p for p in ha.normalize(data)["pillars"] if p["id"] == "extensions")
+        self.assertEqual(p["score"], 2)
+        self.assertIn("strict rule", p["summary"])
+
+
 class RenderTests(unittest.TestCase):
     def test_output_is_escaped_and_self_contained(self):
         a = ha.normalize({"repo": {"name": "<script>x</script>"},

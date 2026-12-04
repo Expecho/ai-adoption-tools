@@ -63,10 +63,46 @@ can reach 4. `unknown` indicators do not count as met: mention them in the summa
 
 ### Gates and overall score
 
-`security` and `extensions` are gates. A repo with no extension configuration at all (no MCP, plugins or
-skills in use) has nothing to vet: score `extensions` from what exists, and say so. If a gate pillar scores
-2 or lower, set `gate_status` to `fail`; 3 is `warn`; 4 or higher is `pass`. The overall score is the
+`security` and `extensions` are gates. If a gate pillar scores 2 or lower, set `gate_status` to `fail`; 3
+is `warn`; 4 or higher is `pass`. The overall score is the
 mean of the eight pillar scores, rounded to one decimal, **capped at 3.0 while any gate is `fail`**.
+
+### Strict scoring of the `extensions` gate
+
+Do not score `extensions` by overall impression. Evaluate exactly these seven conditions, report each as
+one indicator in the `extensions` pillar (use the label `E1` to `E7` at the start of the indicator text),
+and derive the score from the ladder below. Never adjust the result up or down.
+
+Agent extensions are the MCP servers, plugins and marketplaces, skills and hooks that the repository
+configures for agents (the same items as the inventory). Per-developer files that are not committed do
+not count as configuration, but note them.
+
+| id | Condition | `met` when |
+|---|---|---|
+| E1 | Committed | the extension configuration is committed to the repository, not only local or gitignored |
+| E2 | Under review | the extension configuration paths (`.mcp.json`, `.claude/`, `.github/`, skills and hooks directories) are covered by a CODEOWNERS entry or by a committed branch ruleset requiring review. A catch-all entry such as `*` counts as covering them, unless a later, more specific pattern assigns those paths no owner. `unknown` if only server-side branch protection could apply |
+| E3 | Pinned | every MCP server package, plugin and marketplace is pinned to an exact version or commit (no `@latest`, no unpinned `npx -y package`, no floating branch); `n/a` when there are only remote servers, skills or hooks |
+| E4 | Allowlist enforced | committed or managed settings block extensions that are not on an approved list (for example `enabledMcpjsonServers` / `allowedMcpServers`, `strictKnownMarketplaces`, deny rules for unlisted tools), so an unlisted extension cannot run |
+| E5 | Least privilege | permission rules scope MCP tools to what is needed (named tools, not blanket `mcp__*`), no default `bypassPermissions` / `--dangerously-skip-permissions`, secrets are referenced by variable name, and a sandbox or egress restriction exists for servers that need no internet |
+| E6 | Vetted and owned | a committed register (a file) lists each extension with an owner and a review date |
+| E7 | Scanned | an automated scan of MCP servers and skills for prompt injection, over-broad permissions or destructive capability runs in CI or as a hook |
+
+For every condition give the status `met`, `absent`, `partial` or `unknown`, with the file or the missing
+file as evidence. Treat `n/a` as `met`. For E1 to E3, `unknown` counts as `met` (benefit of the doubt, so
+lack of visibility never fails a repo by itself); for E4 to E7, only a definite `met` counts.
+
+| Score | Rule |
+|---|---|
+| 4 | (no extensions in use) The repository configures no MCP servers, plugins, skills or hooks: there is nothing to vet. Say "nothing to vet" in the summary. This passes the gate. |
+| 1 | Extensions are in use and E1 is `absent` |
+| 2 | E1 is `met` but E2 or E3 is `absent` or `partial` |
+| 3 | E1, E2 and E3 are met |
+| 4 | Score 3 conditions, plus E4 and E5 |
+| 5 | Score 4 conditions, plus E6 and E7 |
+
+A missing enforced allowlist (E4) on its own therefore caps the pillar at 3, which is a `warn`, not a
+`fail`. A `fail` needs extensions that are not committed (1), or committed without review or pinning (2).
+State in the pillar summary which rung applies and the first condition that stops the next rung.
 
 ## Workflow steps
 

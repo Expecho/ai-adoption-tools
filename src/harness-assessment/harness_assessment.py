@@ -281,6 +281,36 @@ def gate_status(pillars: list[dict]) -> str:
     return "fail" if low <= 2 else "warn" if low < 4 else "pass"
 
 
+def derive_extensions_score(indicators: list[dict], inventory: dict) -> tuple[int, str] | None:
+    """The strict ladder for the extensions gate (see SKILL.md). Returns (score, rung explanation), or None
+    when the model did not report conditions E1 to E7."""
+    st: dict[str, str] = {}
+    for i in indicators:
+        m = re.match(r"\s*\**\s*(E[1-7])(?!\d)", i["indicator"])
+        if m and m.group(1) not in st:
+            st[m.group(1)] = i["status"]
+    if len(st) < 7:
+        return None
+    in_use = (any(inventory[k] for k in ("skills", "commands", "agents", "mcp_servers"))
+              or any(t["kind"] in ("hook", "plugin") for t in inventory["tools"]))
+    if not in_use:
+        return 4, "no extensions in use: nothing to vet"
+    lenient = lambda c: st[c] in ("met", "unknown")  # E1 to E3: lack of visibility never fails a repo
+    strict = lambda c: st[c] == "met"                # E4 to E7: only a definite pass counts
+    if not lenient("E1"):
+        return 1, "E1 not met: extension configuration is not committed"
+    if not (lenient("E2") and lenient("E3")):
+        bad = [c for c in ("E2", "E3") if not lenient(c)]
+        return 2, f"{' and '.join(bad)} not met"
+    if not (strict("E4") and strict("E5")):
+        bad = [c for c in ("E4", "E5") if not strict(c)]
+        return 3, f"{' and '.join(bad)} not met"
+    if not (strict("E6") and strict("E7")):
+        bad = [c for c in ("E6", "E7") if not strict(c)]
+        return 4, f"{' and '.join(bad)} not met"
+    return 5, "all conditions met"
+
+
 def normalize(data: dict) -> dict:
     """Coerce the assessment into the shape the renderer expects; recompute the derived numbers."""
     by_id = {str(p.get("id")): p for p in _list(data.get("pillars")) if isinstance(p, dict)}
@@ -318,6 +348,15 @@ def normalize(data: dict) -> dict:
         "mcp_servers": items("mcp_servers", ("name", "config_file", "runs_as", "pinned", "notes")),
         "tools": items("tools", ("name", "kind", "source", "description")),
     }
+    for p in pillars:
+        if p["id"] == "extensions":
+            derived = derive_extensions_score(p["indicators"], inventory)
+            if derived and derived[0] != p["score"]:
+                p["summary"] += f" Score set to {derived[0]} by the strict rule ({derived[1]}); the model had given {p['score']:g}."
+                p["score"] = float(derived[0])
+    mean = round(sum(p["score"] for p in pillars) / len(pillars), 1)
+    gate = gate_status(pillars)
+    overall = min(mean, 3.0) if gate == "fail" else mean
     return {
         "inventory": inventory,
         "repo": {"name": _s(r.get("name")) or "repository", "summary": _s(r.get("summary")),
