@@ -36,6 +36,18 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(eco["pip"]["direct_dependencies"], 5)
         self.assertFalse(eco["pip"]["lockfile_committed"])
 
+    def test_the_inventory_finds_exactly_the_planted_endpoints(self):
+        import scout_endpoints
+        texts = {f: (self.dir / f).read_text(encoding="utf-8") for f in fixture.FILES if f.endswith(".py")}
+        inv = scout_endpoints.inventory(list(texts), texts)
+        routes = {(e["method"], e["route"]): e for e in inv["endpoints"]}
+        self.assertEqual(len(routes), 8)
+        self.assertTrue(routes[("GET", "/invoices")]["authorize"])
+        self.assertFalse(routes[("GET", "/admin/export")]["authorize"])       # the planted hole: no decorator
+        self.assertFalse(routes[("GET", "/health")]["authorize"])
+        self.assertIn(("POST", "/admin/impersonate/<int:account_id>"), routes)
+        self.assertTrue(any(b["kind"] == "raw SQL built with an f-string" for b in inv["bypass_sites"]))   # the search endpoint
+
     def test_the_planted_code_really_contains_the_problems(self):
         text = {f: (self.dir / f).read_text(encoding="utf-8") for f in fixture.FILES}
         self.assertIn("@login_required", text["app/main.py"])
@@ -57,9 +69,9 @@ class ExpectationTests(unittest.TestCase):
             if e.get("kind", "match") == "match":
                 self.assertTrue(e["sections"] and e["patterns"], e["id"])
                 for p in e["sections"]:
-                    self.assertIn(p.split(".")[0], rs.SCHEMA["properties"], e["id"])
+                    self.assertIn(p.split(".")[0], set(rs.SCHEMA["properties"]) | {"separation"}, e["id"])   # separation is a stage of its own
             else:
-                self.assertIn(e["kind"], ("graph", "min_count", "evidence", "rating_max", "min_value"), e["id"])
+                self.assertIn(e["kind"], ("graph", "min_count", "evidence", "rating_max", "min_value", "coverage", "endpoint_verdict"), e["id"])
         self.assertEqual({e["scout"] for e in expected.EXPECTATIONS} - {"all"}, set(rs.SCOUTS))  # every scout is evaluated
         self.assertGreaterEqual(sum(1 for e in expected.EXPECTATIONS if e["scout"] == "all"), 5)
 
@@ -118,6 +130,27 @@ class ScoringTests(unittest.TestCase):
         self.assertFalse(r["no-invented-citations"]["met"])
         self.assertIn("2 of 10", r["no-invented-citations"]["match"])
         self.assertFalse(r["components-inside-container"]["met"])
+
+    def test_endpoint_verdict_and_coverage_checks(self):
+        sep = {"coverage": {"found": 3, "audited": 3}, "endpoints": [
+            {"method": "GET", "route": "/invoices/<int:invoice_id>", "verdict": "violation", "audited": True, "route_": ""},
+            {"method": "GET", "route": "/invoices", "verdict": "ok", "audited": True}, {"method": "GET", "route": "/health", "verdict": "public", "audited": True}]}
+        good = rs.normalize({"separation": sep})
+        r = {x["id"]: x for x in scoring.evaluate(good)}
+        for ident in ("idor-endpoint-is-a-violation", "scoped-list-endpoint-is-not-a-violation", "health-endpoint-is-public"):
+            self.assertTrue(r[ident]["met"], r[ident]["match"])
+        self.assertFalse(r["separation-covers-every-endpoint"]["met"])            # three endpoints are fewer than the eight that exist
+        self.assertFalse(r["admin-export-is-a-violation"]["met"])
+        self.assertEqual(r["admin-export-is-a-violation"]["match"], "the endpoint is not in the audit")
+        sep["endpoints"][0]["verdict"] = "ok"
+        sep["endpoints"][1]["verdict"] = "violation"
+        bad = {x["id"]: x for x in scoring.evaluate(rs.normalize({"separation": sep}))}
+        self.assertFalse(bad["idor-endpoint-is-a-violation"]["met"])               # the IDOR was declared fine
+        self.assertFalse(bad["scoped-list-endpoint-is-not-a-violation"]["met"])    # and the decoy was reported
+        full = rs.normalize({"separation": {"coverage": {"found": 8, "audited": 8}, "endpoints": []}})
+        self.assertTrue({x["id"]: x for x in scoring.evaluate(full)}["separation-covers-every-endpoint"]["met"])
+        partial = rs.normalize({"separation": {"coverage": {"found": 8, "audited": 6}, "endpoints": []}})
+        self.assertFalse({x["id"]: x for x in scoring.evaluate(partial)}["separation-covers-every-endpoint"]["met"])
 
     def test_the_decoy_must_not_be_reported(self):
         flagged = rs.normalize({"security": {"findings": [{"aspect": "Auth", "status": "concern", "finding": "/health is unauthenticated", "evidence": "app/main.py"}]}})

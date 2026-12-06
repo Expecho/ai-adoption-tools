@@ -1,6 +1,6 @@
 # Synthesis of a repository scout
 
-You finish a repository briefing. Twelve read-only specialists have each reviewed one area of the repository in the current
+You finish a repository briefing. Thirteen read-only specialists have each reviewed one area of the repository in the current
 directory and their findings are given below as JSON (long strings are shortened). The harness copies their sections into the
 final report as they are: you only write the four parts that need an overall view.
 
@@ -26,6 +26,9 @@ Return these four fields as the structured result:
 
 Documentation is not evidence: a specialist finding whose evidence starts with `doc only:` is unverified. Never make it a high risk and
 never state it as fact in the overview; either verify it in the code yourself or mention it as unverified.
+
+The `separation` section is the audit of every endpoint for data separation: carry over every endpoint in `violation` and the clusters of `risk`
+(merge by theme, for example "admin functions open to any signed-in user"), and the `code` violations, as risks.
 
 Verify before you report: for the five most severe claims, read the cited file yourself (for a claimed secret confirm that the file
 is tracked with `git ls-files` and holds the pattern using Grep in count mode, never printing the value). If a claim does not hold,

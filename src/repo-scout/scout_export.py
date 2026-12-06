@@ -254,6 +254,40 @@ def to_markdown(a: dict, meta: dict | None = None) -> str:
                       [[x["file"], x["commits_last_12_months"], x["lines"], f"{x['top_author_share']:.0%}"] for x in ((m.get("change_hotspots") or {}).get("hotspots") or [])[:8]])]
     md += [_findings(mt["findings"])]
 
+    ob = a["observability"]
+    md += [f"## 12. Logging, observability and audit {_rating(ob['rating'])}", "", ob["summary"], ""]
+    if ob.get("rating_note"):
+        md += [f"_{ob['rating_note']}_", ""]
+    if ob["verdict"]:
+        md += [f"**Could the team see, diagnose and reconstruct what happened?** {ob['verdict']}", ""]
+    if ob["audit_trace"]:
+        md += ["### Audit trace: the most sensitive operations", "", _table(["Operation", "Audited", "What is recorded", "Where it is stored", "Evidence"],
+                                                                           [[t["operation"], t["audited"], t["recorded"], t["stored"], t["evidence"]] for t in ob["audit_trace"]])]
+    om = ob.get("measured") or {}
+    if om:
+        un, sw, se = om.get("unstructured_logging") or {}, om.get("swallowed_exceptions") or {}, om.get("security_event_logging") or {}
+        md += ["### Measured (approximate counts)", "", _table(["Measure", "Value"], [
+            ["Logging libraries", ", ".join(x["name"] for x in om.get("logging_libraries") or []) or "none"],
+            ["Unstructured logging calls", un.get("total", 0)], ["Swallowed exceptions", sw.get("total", 0)],
+            ["Log calls that may carry sensitive data", (om.get("sensitive_data_in_log_calls_possible") or {}).get("total", 0)],
+            ["Authentication files / of which log something", f"{se.get('auth_related_files', 0)} / {se.get('of_which_with_a_logging_call', 0)}"],
+            ["Correlation markers", ", ".join(x["name"] for x in om.get("correlation_markers") or []) or "none"],
+            ["Audit patterns", ", ".join(x["name"] for x in om.get("audit_patterns") or []) or "none"]])]
+    md += [_findings(ob["findings"])]
+
+    sp = a["separation"]
+    if sp["endpoints"] or sp["code"]:
+        word = {"ok": "separated", "public": "public by design", "risk": "AT RISK", "violation": "VIOLATION", "unknown": "not determined"}
+        rank = {"violation": 0, "risk": 1, "unknown": 2, "ok": 3, "public": 4}
+        md += ["## 13. Data separation per endpoint", "", sp["summary"], ""]
+        if sp["code"]:
+            md += ["### Code that violates data separation", "", _table(["Verdict", "Where", "Kind", "Why"], [[f"{c['verdict'].upper()} ({c['severity']})", f"{c['file']}:{c['line']}" if c["line"] else c["file"], c["kind"], c["why"]]
+                                                                                                          for c in sorted(sp["code"], key=lambda c: rank[c["verdict"]])])]
+        md += ["### All endpoints", "", _table(["Verdict", "Endpoint", "Where", "Authentication and authorization", "Tenant from", "Object check", "Data scope", "Why"],
+                                              [[word[e["verdict"]] + (f" ({e['severity']})" if e["verdict"] in ("violation", "risk") else ""), f"{e['method']} {e['route']}", f"{e['file']}:{e['line']}",
+                                                f"{e['authentication']}; {e['authorization']}", e["tenant_source"], e["object_check"], e["data_scope"], e["summary"]]
+                                               for e in sorted(sp["endpoints"], key=lambda e: rank[e["verdict"]])])]
+
     order = {"high": 0, "medium": 1, "low": 2}
     md += ["## Risks and recommendations", "", "### Risks", ""] + [f"{n}. **{r['severity']}** {r['title']}: {r['detail']}" for n, r in enumerate(sorted(a["risks"], key=lambda r: order[r["severity"]]), 1)]
     md += ["", "### Recommendations", ""] + [f"{n}. **{r['priority']}** {r['title']}: {r['detail']}" for n, r in enumerate(sorted(a["recommendations"], key=lambda r: order[r["priority"]]), 1)]

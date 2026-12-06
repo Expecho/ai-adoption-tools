@@ -246,11 +246,17 @@ def apply_ratings(n: dict) -> dict:
 
     iso = n["data_isolation"]
     caps = []
-    highs = sum(1 for v in iso["violations"] if v["severity"] == "high")
+    sp = n["separation"]
+    found = [v for v in iso["violations"]] + [x for x in sp["endpoints"] + sp["code"] if x["verdict"] == "violation"]
+    highs = sum(1 for v in found if v["severity"] == "high")
+    audited = sum(1 for e in sp["endpoints"] if e["audited"])
+    bad = sum(1 for e in sp["endpoints"] if e["audited"] and e["verdict"] in ("violation", "risk"))
     if highs:
-        caps.append((2.0, "a reachable cross-customer violation"))
-    elif sum(1 for v in iso["violations"] if v["severity"] == "medium") >= 2:
+        caps.append((2.0, f"{highs} reachable cross-customer violation(s)" + (" at endpoints or in code" if sp["endpoints"] else "")))
+    elif sum(1 for v in found if v["severity"] == "medium") >= 2:
         caps.append((3.0, "two or more medium violations"))
+    if audited >= 10 and bad / audited >= 0.2:
+        caps.append((3.0, f"{bad} of {audited} audited endpoints in violation or at risk"))
     _apply(iso, [f["status"] for f in iso["levels"]], caps)
 
     dep = n["dependencies"]
@@ -294,6 +300,22 @@ def apply_ratings(n: dict) -> dict:
     elif hard >= 10:
         caps.append((3.0, f"{hard} functions with complexity over 30"))
     _apply(mt, [f["status"] for f in mt["findings"]], caps)
+
+    ob = n["observability"]
+    om = ob.get("measured") or {}
+    caps = []
+    unaudited = sum(1 for t in ob["audit_trace"] if t["audited"] == "no")
+    if unaudited >= 3:
+        caps.append((2.5, f"{unaudited} sensitive operations with no audit record"))
+    elif unaudited:
+        caps.append((3.0, f"{unaudited} sensitive operation(s) with no audit record"))
+    leaks = (om.get("sensitive_data_in_log_calls_possible") or {}).get("total") or 0
+    swallowed = (om.get("swallowed_exceptions") or {}).get("total") or 0
+    if swallowed >= 100:
+        caps.append((3.0, f"{swallowed} swallowed exceptions"))
+    if not (om.get("logging_libraries") or []) and (om.get("unstructured_logging") or {}).get("total"):
+        caps.append((2.5, "no logging framework, only console output"))
+    _apply(ob, [f["status"] for f in ob["findings"]] + [t["status"] for t in ob["audit_trace"]], caps)
 
     ai = n["ai"]
     if ai["present"]:

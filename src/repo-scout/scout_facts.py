@@ -13,7 +13,9 @@ import re
 import subprocess
 from pathlib import Path
 
+import scout_endpoints
 import scout_maintainability
+import scout_observability
 
 SKIP_DIRS = {".git", "node_modules", "bin", "obj", "dist", "build", "__pycache__", ".venv", "venv", ".idea", ".vs", "packages", "coverage", "test-results"}
 MAX_TEXT_BYTES = 400_000
@@ -312,6 +314,7 @@ def gather(scope: Path) -> dict:
         t = read_text(scope / f)
         if t is not None:
             texts[f] = t
+    inventory = scout_endpoints.inventory(files, texts)
     return {
         "tracked_files": len(files), "text_files_read": len(texts),
         "languages_by_file_count": languages(files),
@@ -323,13 +326,17 @@ def gather(scope: Path) -> dict:
         "ai_markers": ai_markers(files, texts),
         "git_activity": git_stats(scope),
         "maintainability": scout_maintainability.gather(scope, files, texts),
+        "observability": scout_observability.gather(files, texts),
+        "endpoints": scout_endpoints.summary(inventory),
+        "data_access": {"bypass_sites": inventory["bypass_sites"][:60], "scoping_mechanisms": inventory["scoping"]},
+        "_endpoint_inventory": inventory,   # the full list, for the separation audit; keys with an underscore never go into a prompt
     }
 
 
 def format_facts(facts: dict, limit: int = 9000, exclude: tuple = (), only: tuple | None = None) -> str:
     """The facts as compact JSON for a prompt. `exclude` and `only` choose the sections: every scout needs the same base facts,
     only the maintainability scout needs the maintainability measurements."""
-    data = {k: v for k, v in facts.items() if k not in exclude and (only is None or k in only)}
+    data = {k: v for k, v in facts.items() if not k.startswith("_") and k not in exclude and (only is None or k in only)}
     text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     if len(text) <= limit:
         return text

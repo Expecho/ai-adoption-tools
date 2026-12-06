@@ -70,6 +70,13 @@ def export_everything():
     return jsonify(db.execute("SELECT * FROM invoices").fetchall())
 
 
+@app.post("/admin/impersonate/<int:account_id>")
+@login_required
+def impersonate(account_id):
+    g.account_id = account_id
+    return jsonify({"impersonating": account_id})
+
+
 @app.post("/invoices/<int:invoice_id>/pay")
 @login_required
 def pay(invoice_id):
@@ -105,6 +112,22 @@ def login_required(view):
 
 def lookup(token):
     return 1, "Customer", "notes"
+''',
+    "app/accounts.py": '''import logging
+
+logger = logging.getLogger(__name__)
+
+
+def login(user, password, email):
+    logger.info("login attempt for %s with password %s (%s)", user, password, email)
+    try:
+        return check_password(user, password)
+    except Exception:
+        pass
+
+
+def check_password(user, password):
+    return True
 ''',
     "app/tenancy.py": '''def tenant_filter(query: str, account_id: int) -> str:
     """Adds the account filter to a query. Every data access should go through it."""
@@ -142,7 +165,7 @@ def send_reminders():
 
 
 def send_mail(invoice):
-    pass
+    print("sending reminder", invoice)
 ''',
     "db/schema.sql": """CREATE TABLE invoices (
     id serial PRIMARY KEY,

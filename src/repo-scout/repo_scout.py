@@ -2,9 +2,9 @@
 """
 Repo scout: get a quick, evidence-based briefing on a repository.
 
-Runs twelve read-only specialist scouts in parallel, each as its own headless Claude (`claude -p`) inside the repository
-you point it at: architecture, tech stack, dependencies and licences, AI usage, tests, maintainability, security, data
-isolation, scalability, resilience, database and deployment. Each scout (its instructions live in plugin/agents/*.md) returns only
+Runs thirteen read-only specialist scouts in parallel, each as its own headless Claude (`claude -p`) inside the repository
+you point it at: architecture, tech stack, dependencies and licences, AI usage, tests, maintainability, logging and audit, security,
+data isolation, scalability, resilience, database and deployment. Each scout (its instructions live in plugin/agents/*.md) returns only
 its own section as structured JSON. The script copies the sections into the briefing as they are, one more call writes
 the overview, the risks and the recommendations from them, and the result is rendered as one self-contained HTML file
 (and optionally kept as JSON). A scout that fails leaves its section marked "not assessed" instead of losing the run.
@@ -30,10 +30,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import scout_diagrams as dg
+import scout_endpoints as eps
 import scout_export as ex
+import scout_issues as si
 import scout_facts
 import scout_quality
 
@@ -193,6 +196,19 @@ _MAINTAINABILITY = {
     },
     "required": ["rating", "summary", "verdict", "findings", "hotspots"],
 }
+AUDITED = ("yes", "partly", "no", "unknown")
+_OBSERVABILITY = {
+    "type": "object",
+    "properties": {
+        **_RATED["properties"],
+        "verdict": _STR,
+        "audit_trace": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"operation": _STR, "audited": {"enum": list(AUDITED)}, "recorded": _STR, "stored": _STR, "evidence": _STR},
+            "required": ["operation", "audited"]}},
+    },
+    "required": ["rating", "summary", "verdict", "findings", "audit_trace"],
+}
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -299,6 +315,7 @@ SCHEMA = {
         "ai": _AI,
         "tests": _TESTS,
         "maintainability": _MAINTAINABILITY,
+        "observability": _OBSERVABILITY,
         "stack_findings": _FINDINGS,
         "risks": {
             "type": "array",
@@ -312,7 +329,7 @@ SCHEMA = {
         },
     },
     "required": ["repo", "overview", "tech_stack", "architecture", "deployment", "security", "data_isolation", "database",
-                 "scalability", "resilience", "dependencies", "ai", "tests", "maintainability", "risks", "recommendations"],
+                 "scalability", "resilience", "dependencies", "ai", "tests", "maintainability", "observability", "risks", "recommendations"],
 }
 
 
@@ -359,7 +376,7 @@ _AZ_SERVICES = [
     "storage container-rm", "backup vault",
     "servicebus namespace", "servicebus queue", "servicebus topic", "eventgrid topic", "eventgrid system-topic",
     "eventhubs namespace", "eventhubs eventhub",
-    "monitor autoscale", "monitor metrics alert", "monitor scheduled-query", "monitor action-group",
+    "monitor autoscale", "monitor log-analytics workspace", "monitor metrics alert", "monitor scheduled-query", "monitor action-group",
     "monitor diagnostic-settings", "monitor app-insights component", "monitor app-insights web-test",
     "network vnet", "network nsg", "network public-ip", "network private-endpoint", "network application-gateway",
     "network front-door", "afd profile", "dns zone",
@@ -396,7 +413,7 @@ CLI_DENY_PREFIXES = (
      # data plane and logs: customer data and personal data
      "az storage blob", "az storage container list", "az storage container show", "az storage file", "az storage table",
      "az storage queue", "az storage share", "az storage entity", "az storage message",
-     "az monitor log-analytics", "az monitor app-insights query", "az monitor activity-log"]
+     "az monitor log-analytics query", "az monitor log-analytics workspace get-shared-keys", "az monitor app-insights query", "az monitor activity-log"]
 )
 CLI_DENY = (
     [f"Bash({p}:*)" for p in CLI_DENY_PREFIXES]
@@ -419,6 +436,7 @@ SCOUTS = {
     "ai": ("ai-scout", ("ai",)),
     "test": ("test-scout", ("tests",)),
     "maintainability": ("maintainability-scout", ("maintainability",)),
+    "observability": ("observability-scout", ("observability",)),
     "security": ("security-scout", ("security",)),
     "isolation": ("isolation-scout", ("data_isolation",)),
     "scalability": ("scalability-scout", ("scalability",)),
@@ -618,19 +636,128 @@ def resolve_scope(repo: Path, scope: str) -> tuple[Path, str]:
     return sub, str(rel).replace("\\", "/")
 
 
+def facts_text_for(name: str, facts: dict) -> str:
+    """The facts a scout gets. Everybody gets the base facts; the maintainability and observability scouts get their own measurements,
+    the isolation scout also gets the endpoint inventory and the places that can bypass tenant scoping."""
+    if name == "maintainability":
+        return scout_facts.format_facts(facts, limit=15000, only=("languages_by_file_count", "tests", "git_activity", "maintainability"))
+    if name == "observability":
+        return scout_facts.format_facts(facts, limit=12000, only=("languages_by_file_count", "git_activity", "observability"))
+    if name == "isolation":
+        return scout_facts.format_facts(facts, limit=14000, exclude=("maintainability", "observability"))
+    return scout_facts.format_facts(facts, exclude=("maintainability", "observability", "endpoints", "data_access"))
+
+
+def plan_all(only: set[str], skip: set[str], reuse: bool, existing: set[str], separation_cached: bool, audit: bool) -> tuple[list[str], list[str], bool, bool]:
+    """(scouts to run, scouts taken from earlier runs, run the separation audit, load the earlier audit). `separation` is a stage of its own."""
+    scout_only, scout_skip = only - {"separation"}, skip - {"separation"}
+    if only and not scout_only:
+        names, reused = [], [n for n in SCOUTS if n in existing and n not in scout_skip]
+    else:
+        names, reused = plan_runs(scout_only, scout_skip, reuse, existing)
+    run_sep = audit and "separation" not in skip and (not only or "separation" in only) and not (reuse and separation_cached)
+    return names, reused, run_sep, audit and separation_cached and not run_sep
+
+
+def separation_context(parts: dict) -> str:
+    """What the isolation scout found about the tenancy model, for the auditors to verify and reuse."""
+    iso = (parts.get("isolation") or {}).get("data_isolation") or {}
+    lines = [f"Tenancy model found by the isolation scout (verify it where an endpoint depends on it): {iso.get('model') or 'not available'}"]
+    for level in iso.get("levels") or []:
+        if isinstance(level, dict):
+            lines.append(f"- {level.get('aspect')}: {level.get('status')}: {str(level.get('finding'))[:170]}")
+    return "\n".join(lines)[:2800]
+
+
+def separation_prompt(instructions: str, root: Path, orientation: str, scope: str, context: str, bypass: list[dict], batch: list[dict], number: int, total: int) -> str:
+    rows = [{**{k: e[k] for k in ("id", "method", "route", "file", "line", "name", "class", "base", "framework")},
+             "declared": "anonymous" if e["anonymous"] else "authorize" if e["authorize"] else "nothing declared on the endpoint",
+             "markers": e["markers"], "webhook": e["webhook"], "note": e["notes"]} for e in batch]
+    where = f"Audit ONLY endpoints of the folder `{scope}`; your working directory is that folder." if scope else f"The repository is at {root}, your working directory."
+    return (f"{instructions}\n\n---\nTASK (batch {number} of {total})\n{where} Orientation:\n{orientation}\nToday's date: {dt.date.today().isoformat()}.\n\n"
+            f"{context}\n\nPLACES THAT CAN BYPASS TENANT SCOPING (found by the harness, check the ones your endpoints reach):\n"
+            f"{json.dumps(bypass[:60], separators=(',', ':'))}\n\nENDPOINTS TO AUDIT ({len(rows)}), one result for EACH id:\n"
+            f"{json.dumps(rows, ensure_ascii=False, separators=(',', ':'))}\n")
+
+
+def slim_separation(sep: dict) -> dict:
+    """The audit as the synthesis needs it: the counts and every endpoint that is not fine, not the hundreds that are."""
+    bad = [{"id": e.get("id"), "endpoint": f"{e.get('method')} {e.get('route')}", "verdict": e.get("verdict"), "severity": e.get("severity"), "why": e.get("summary"), "evidence": e.get("evidence")}
+           for e in sep.get("endpoints", []) if e.get("verdict") in ("violation", "risk")][:50]
+    return {"summary": sep.get("summary"), "coverage": sep.get("coverage"), "endpoints_in_violation_or_at_risk": bad, "code": (sep.get("code") or [])[:30]}
+
+
+def with_separation(sections: dict, sep: dict | None) -> dict:
+    return {**sections, "separation": slim_separation(sep)} if sep else sections
+
+
+def run_separation(root: Path, scope: str, inventory: dict, context: str, orientation: str, model: str | None, max_turns: int, timeout: int, jobs: int,
+                   batch_size: int, max_endpoints: int, dump_dir: Path | None, say) -> tuple[dict, dict]:
+    """Audit every endpoint of the inventory for data separation, in parallel batches of about `batch_size`, and merge the verdicts with
+    what the harness knows about each endpoint. An endpoint that was not audited is `unknown`, never `ok`."""
+    started = time.time()
+    all_eps = inventory["endpoints"]
+    batches = eps.batches(all_eps[:max_endpoints], batch_size, max_endpoints)
+    instructions = (PLUGIN_DIR / "separation.md").read_text(encoding="utf-8")
+    results: dict[str, dict] = {}
+    code: list[dict] = []
+    failed: dict[int, str] = {}
+    spent = {"cost_usd": 0.0, "turns": 0}
+
+    def one(k: int) -> None:
+        batch = batches[k]
+        prompt = separation_prompt(instructions, root, orientation, scope, context, inventory["bypass_sites"], batch, k + 1, len(batches))
+        try:
+            data, info = run_claude(f"separation-{k + 1}", prompt, _SEP_BATCH, READ_ONLY_TOOLS, root, model, max(60, max_turns), timeout, dump_dir)
+            for x in data.get("endpoints") or []:
+                if isinstance(x, dict) and x.get("id"):
+                    results[str(x["id"])] = x
+            code.extend(c for c in data.get("code") or [] if isinstance(c, dict))
+            spent["cost_usd"] += info["cost_usd"]
+            spent["turns"] += info["turns"] or 0
+            say(f"  separation {k + 1:>2}/{len(batches)} done  {info['duration_s']:>4}s  ${info['cost_usd']:.2f}  {len(batch)} endpoints")
+        except Exception as e:
+            failed[k] = str(e)
+            say(f"  separation {k + 1:>2}/{len(batches)} FAILED {str(e)[:160]}")
+
+    with cf.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        list(pool.map(one, range(len(batches))))
+    in_failed = {e["id"]: failed[k] for k, b in enumerate(batches) if k in failed for e in b}
+    covered = {e["id"] for b in batches for e in b}
+    rows = []
+    for e in all_eps:
+        row = {f: e.get(f) for f in ("id", "method", "route", "file", "line", "name", "framework", "authorize", "anonymous", "markers", "webhook", "notes")}
+        r = results.get(e["id"])
+        if r:
+            row.update({f: r.get(f, "") for f in ("verdict", "severity", "authentication", "authorization", "tenant_source", "object_check", "data_scope", "user_level", "summary", "evidence")})
+            row["audited"] = True
+        else:
+            row.update({"verdict": "unknown", "audited": False, "summary": (f"Not audited: {in_failed[e['id']][:200]}" if e["id"] in in_failed else
+                                                                              f"Not audited: over the limit of {max_endpoints} endpoints" if e["id"] not in covered else
+                                                                              "The auditor returned no verdict for this endpoint")})
+        rows.append(row)
+    n = {v: sum(1 for r in rows if r["verdict"] == v and r["audited"]) for v in VERDICTS}
+    audited = sum(1 for r in rows if r["audited"])
+    summary = (f"{audited} of {len(rows)} endpoints audited: {n['ok']} separated, {n['public']} public by design, {n['risk']} at risk, {n['violation']} in violation"
+               f", {len(rows) - audited + n['unknown']} not determined.")
+    cov = {"found": len(rows), "audited": audited, "batches": len(batches), "failed_batches": len(failed), "over_limit": max(0, len(all_eps) - max_endpoints)}
+    spent["duration_s"] = round(time.time() - started)
+    return {"summary": summary, "coverage": cov, "endpoints": rows, "code": code}, spent
+
+
 def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: int, cli: bool, only: set[str], skip: set[str],
-            reuse: bool, parts_dir: Path, dump_dir: Path | None, scope: str = "") -> tuple[dict, dict]:
+            reuse: bool, parts_dir: Path, dump_dir: Path | None, scope: str = "", audit: bool = True, endpoint_batch: int = 25,
+            max_endpoints: int = 600) -> tuple[dict, dict]:
     """Run the scouts in parallel, then the synthesis. Returns (briefing, info). `scope` is a folder inside the repository."""
     root, scope = resolve_scope(repo, scope)
     parts_dir.mkdir(parents=True, exist_ok=True)
     existing = {n for n in SCOUTS if (parts_dir / f"{n}.json").is_file()}
-    to_run, reused = plan_runs(only, skip, reuse, existing)
+    sep_file = parts_dir / "separation.json"
+    to_run, reused, run_sep, load_sep = plan_all(only, skip, reuse, existing, sep_file.is_file(), audit)
     parts = {n: json.loads((parts_dir / f"{n}.json").read_text(encoding="utf-8")) for n in reused}
     orientation = orient(root, scope) if not scope else orient(root, scope)
     print("Gathering facts (secret scan, tests, dependencies, delivery)...", file=sys.stderr)
     facts = scout_facts.gather(root)
-    base_facts = scout_facts.format_facts(facts, exclude=("maintainability",))
-    maint_facts = scout_facts.format_facts(facts, limit=15000, only=("languages_by_file_count", "tests", "git_activity", "maintainability"))
     (parts_dir / "_facts.json").write_text(json.dumps(facts, indent=2, ensure_ascii=False), encoding="utf-8")
     available = [n for n in CLI_NAMES if shutil.which(n)] if cli else []
     cli_line = (f"Available CLIs for read-only deep dives: {', '.join(available) or 'none installed'}." if cli
@@ -647,7 +774,7 @@ def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: i
         agent, fields = SCOUTS[name]
         try:
             tools, body = load_agent(agent)
-            data, info = run_claude(name, scout_prompt(body, root, orientation, cli_line, maint_facts if name == "maintainability" else base_facts, scope), section_schema(fields),
+            data, info = run_claude(name, scout_prompt(body, root, orientation, cli_line, facts_text_for(name, facts), scope), section_schema(fields),
                                     allowed_tools(tools, cli), root, model, max_turns, timeout, dump_dir)
             parts[name] = data
             (parts_dir / f"{name}.json").write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -664,6 +791,23 @@ def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: i
     with cf.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
         list(pool.map(one, to_run))
 
+    sep = None
+    if run_sep:
+        inventory = facts["_endpoint_inventory"]
+        if inventory["endpoints"]:
+            n_batches = len(eps.batches(inventory["endpoints"][:max_endpoints], endpoint_batch, max_endpoints))
+            print(f"Auditing the data separation of {min(len(inventory['endpoints']), max_endpoints)} of {len(inventory['endpoints'])} endpoints "
+                  f"in {n_batches} batches ({jobs} at a time)...", file=sys.stderr)
+            sep, sinfo = run_separation(root, scope, inventory, separation_context(parts), orientation, model, max_turns, timeout, jobs, endpoint_batch, max_endpoints, dump_dir, say)
+            sep_file.write_text(json.dumps(sep, indent=2, ensure_ascii=False), encoding="utf-8")
+            costs["separation"] = {**sinfo, "denials": 0}
+            say(f"  separation   done  {sinfo['duration_s']:>4}s  ${sinfo['cost_usd']:.2f}  {sep['coverage']['audited']} of {sep['coverage']['found']} endpoints audited")
+        else:
+            print("No endpoints found: the data separation audit is skipped.", file=sys.stderr)
+    elif load_sep:
+        sep = json.loads(sep_file.read_text(encoding="utf-8"))
+        print("Reusing the earlier data separation audit.", file=sys.stderr)
+
     _, failed = merge_parts(parts, {})
     synth: dict = {}
     if len(failed) < len(SCOUTS):
@@ -672,7 +816,7 @@ def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: i
         prompt = ((PLUGIN_DIR / "synthesis.md").read_text(encoding="utf-8")
                   + f"\n\n---\nORIENTATION\n{orientation}\nToday's date: {dt.date.today().isoformat()}.\n\n"
                   + "NOT ASSESSED (specialist failed or was skipped): " + (", ".join(failed) or "none") + "\n\n"
-                  + "SPECIALIST SECTIONS (JSON)\n" + json.dumps(condense(merge_parts(parts, {})[0]), ensure_ascii=False, separators=(",", ":")))
+                  + "SPECIALIST SECTIONS (JSON)\n" + json.dumps(condense(with_separation(merge_parts(parts, {})[0], sep)), ensure_ascii=False, separators=(",", ":")))
         try:
             synth, info = run_claude("synthesis", prompt, section_schema(SYNTH_FIELDS), tools, root, model, 40, min(timeout, 900), dump_dir)
             costs["synthesis"] = info
@@ -681,11 +825,15 @@ def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: i
             errors["synthesis"] = str(e)
             say(f"  synthesis    FAILED {str(e)[:200]}")
     merged, failed = merge_parts(parts, synth)
-    merged.setdefault("maintainability", {})["measured"] = facts["maintainability"]   # measured by the harness, shown next to the scout's judgement
+    if sep:
+        merged["separation"] = sep
+    merged.setdefault("maintainability", {})["measured"] = facts["maintainability"]
+    merged.setdefault("observability", {})["measured"] = facts["observability"]   # measured by the harness, shown next to the scout's judgement
     # every file path a finding cites is looked up in the repository (evidence that does not exist is flagged in the report)
     merged["evidence_check"] = scout_quality.validate_evidence(merged, scout_facts.tracked_files(repo), [root, repo])
     info = {"cost_usd": sum(c["cost_usd"] for c in costs.values()), "costs": costs, "errors": errors,
-            "failed": failed + (["synthesis"] if "synthesis" in errors else []), "ran": to_run, "reused": reused}
+            "failed": failed + (["synthesis"] if "synthesis" in errors else []) + (["separation"] if sep and sep["coverage"]["found"] and not sep["coverage"]["audited"] else []),
+            "ran": to_run, "reused": reused}
     return merged, info
 
 
@@ -731,8 +879,17 @@ def _rows(v, fields: tuple[str, ...], required: str = "name") -> list[dict]:
     return [{f: _s(x.get(f)) for f in fields} for x in _list(v) if isinstance(x, dict) and _s(x.get(required))]
 
 
+ACRONYMS = {"OWASP", "HTTPS", "CORS", "CSRF", "SSRF", "GDPR", "RBAC", "OIDC", "OAUTH", "SAML", "CICD"}
+
+
+def _aspect(text: str) -> str:
+    """A scout sometimes names a layer in capitals (DATABASE, JOBS AND MESSAGING): show it as a normal label. API, TLS and the like stay."""
+    t = text.strip()
+    return t.capitalize() if t.isupper() and len(t) >= 4 and t not in ACRONYMS else t
+
+
 def _findings(v) -> list[dict]:
-    return [{"aspect": _s(x.get("aspect")), "status": _pick(x.get("status"), FINDING_STATUS, "unknown"),
+    return [{"aspect": _aspect(_s(x.get("aspect"))), "status": _pick(x.get("status"), FINDING_STATUS, "unknown"),
              "finding": _s(x.get("finding")), "evidence": _s(x.get("evidence")),
              "check": _pick(x.get("check"), ("ok", "partial", "missing", "live", "doc", "none"), ""), "missing": _s(x.get("missing"))}
             for x in _list(v) if isinstance(x, dict) and (_s(x.get("aspect")) or _s(x.get("finding")))]
@@ -823,6 +980,65 @@ def _maintainability(v) -> dict:
     return out
 
 
+VERDICTS = ("ok", "violation", "risk", "public", "unknown")
+SEP_STATUS = {"ok": "good", "public": "n/a", "risk": "partial", "violation": "concern", "unknown": "unknown"}
+_SEP_BATCH = {
+    "type": "object",
+    "properties": {
+        "endpoints": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"id": _STR, "verdict": {"enum": list(VERDICTS)}, "severity": {"enum": list(SEVERITY)}, "authentication": _STR, "authorization": _STR,
+                           "tenant_source": _STR, "object_check": _STR, "data_scope": _STR, "user_level": _STR, "summary": _STR, "evidence": _STR},
+            "required": ["id", "verdict", "summary"]}},
+        "code": {"type": "array", "items": {
+            "type": "object",
+            "properties": {"file": _STR, "line": _STR, "kind": _STR, "verdict": {"enum": ["violation", "risk"]}, "severity": {"enum": list(SEVERITY)}, "why": _STR, "evidence": _STR},
+            "required": ["file", "verdict", "why"]}},
+    },
+    "required": ["endpoints", "code"],
+}
+AUDIT_STATUS = {"yes": "good", "partly": "partial", "no": "concern", "unknown": "unknown"}
+
+
+def _observability(v) -> dict:
+    v = _dict(v)
+    out = _rated(v)
+    out["verdict"] = _s(v.get("verdict"))
+    out["audit_trace"] = [{"operation": _s(x.get("operation")), "audited": _pick(x.get("audited"), AUDITED, "unknown"), "status": AUDIT_STATUS[_pick(x.get("audited"), AUDITED, "unknown")],
+                           "recorded": _s(x.get("recorded")), "stored": _s(x.get("stored")), "evidence": _s(x.get("evidence")),
+                           "check": _pick(x.get("check"), ("ok", "partial", "missing", "live", "doc", "none"), ""), "missing": _s(x.get("missing"))}
+                          for x in _list(v.get("audit_trace")) if isinstance(x, dict) and _s(x.get("operation"))]
+    out["measured"] = _dict(v.get("measured"))   # set by the harness from its own measurements, never by a scout
+    return out
+
+
+def _separation(v) -> dict:
+    """The per-endpoint data separation audit: every endpoint with the verdict of the auditor, and the code that violates separation."""
+    v = _dict(v)
+    default_sev = {"violation": "high", "risk": "medium"}
+    checks = ("ok", "partial", "missing", "live", "doc", "none")
+    endpoints = []
+    for x in _list(v.get("endpoints")):
+        if not isinstance(x, dict) or not (_s(x.get("route")) or _s(x.get("id"))):
+            continue
+        verdict = _pick(x.get("verdict"), VERDICTS, "unknown")
+        endpoints.append({
+            **{f: _s(x.get(f)) for f in ("id", "method", "route", "file", "name", "framework", "authentication", "authorization", "tenant_source", "object_check",
+                                          "data_scope", "user_level", "summary", "evidence", "notes", "missing")},
+            "line": x.get("line") if isinstance(x.get("line"), int) else _s(x.get("line")),
+            "verdict": verdict, "status": SEP_STATUS[verdict], "severity": _pick(x.get("severity"), SEVERITY, default_sev.get(verdict, "low")),
+            "authorize": bool(x.get("authorize")), "anonymous": bool(x.get("anonymous")), "webhook": bool(x.get("webhook")),
+            "markers": [_s(m) for m in _list(x.get("markers"))][:4], "audited": x.get("audited") is not False, "check": _pick(x.get("check"), checks, "")})
+    code = []
+    for x in _list(v.get("code")):
+        if isinstance(x, dict) and (_s(x.get("file")) or _s(x.get("why"))):
+            verdict = _pick(x.get("verdict"), ("violation", "risk"), "risk")
+            code.append({**{f: _s(x.get(f)) for f in ("file", "line", "kind", "why", "evidence", "missing")}, "verdict": verdict, "status": SEP_STATUS[verdict],
+                         "severity": _pick(x.get("severity"), SEVERITY, default_sev[verdict]), "check": _pick(x.get("check"), checks, "")})
+    cov = {k: int(n) for k, n in _dict(v.get("coverage")).items() if isinstance(n, (int, float))}
+    return {"summary": _s(v.get("summary")), "coverage": cov, "endpoints": endpoints, "code": code}
+
+
 def _isolation(v) -> dict:
     v = _dict(v)
     return {"model": _s(v.get("model")), "rating": _rating(v.get("rating")),
@@ -878,6 +1094,8 @@ def normalize(data: dict) -> dict:
         "ai": _ai(data.get("ai")),
         "tests": _tests(data.get("tests")),
         "maintainability": _maintainability(data.get("maintainability")),
+        "observability": _observability(data.get("observability")),
+        "separation": _separation(data.get("separation")),
         "risks": [{"title": _s(x.get("title")), "detail": _s(x.get("detail")),
                    "severity": _pick(x.get("severity"), SEVERITY, "medium")}
                   for x in _list(data.get("risks")) if isinstance(x, dict)],
@@ -957,6 +1175,8 @@ td.c,th.c{text-align:center}
 .callout{border-radius:8px;padding:10px 14px;margin:10px 0}
 .callout.good{background:var(--good-soft)}.callout.warn{background:var(--warn-soft)}.callout.bad{background:var(--bad-soft)}.callout.info{background:var(--accent-soft)}
 footer{margin-top:48px;color:var(--muted);font-size:13px}
+nav.toc a.issues-link{background:var(--bad);font-weight:600}
+.wide td,.wide th{font-size:13px}
 .ev{font-size:11.5px;margin-left:4px}.ev.ok{color:var(--good)}.ev.bad{color:var(--bad);font-weight:600}.ev.doc{color:var(--warn)}
 .toolbar{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--bg);border-bottom:1px solid var(--border);padding:8px 0;margin:8px 0}
 .toolbar[hidden]{display:none}
@@ -987,7 +1207,8 @@ SECTIONS = [("overview", "1. What it does"), ("stack", "2. Tech stack"), ("archi
             ("quality", "7. Scalability &amp; resilience"),
             ("dependencies", "8. Dependencies, licences &amp; lifecycle"), ("ai", "9. AI integrations &amp; MCP"),
             ("tests", "10. Tests"), ("maintainability", "11. Maintainability"),
-            ("risks", "Risks &amp; recommendations")]
+            ("observability", "12. Logging, observability &amp; audit"),
+            ("separation", "13. Data separation per endpoint"), ("risks", "Risks &amp; recommendations")]
 
 
 def _bar(rating: float) -> str:
@@ -1073,7 +1294,7 @@ def render_html(a: dict, meta: dict) -> str:
     kpi = lambda title, section: (f'<div class="card"><h3>{title}</h3>{_rating_html(a[section]["rating"])}'
                                   f'<p class="kpi-l">{rich(a[section]["summary"])}</p></div>')
     kpis = (kpi("Security", "security") + kpi("Data isolation", "data_isolation") + kpi("Scalability", "scalability")
-            + kpi("Resilience", "resilience") + kpi("Dependencies", "dependencies") + kpi("Tests", "tests") + kpi("Maintainability", "maintainability")
+            + kpi("Resilience", "resilience") + kpi("Dependencies", "dependencies") + kpi("Tests", "tests") + kpi("Maintainability", "maintainability") + kpi("Logging &amp; audit", "observability")
             + (kpi("AI governance", "ai") if a["ai"]["present"] else ""))
 
     caps = "".join(f"<li>{rich(c)}</li>" for c in ov["capabilities"]) or '<li class="n">None found.</li>'
@@ -1109,7 +1330,12 @@ def render_html(a: dict, meta: dict) -> str:
     recs = "".join(f'<li><span class="pill {r["priority"]}">{esc(r["priority"])}</span> <b>{rich(r["title"])}</b><br>{rich(r["detail"])}</li>'
                    for r in sorted(a["recommendations"], key=lambda r: prio[r["priority"]])) or '<li class="n">None.</li>'
 
+    issues_href = esc(meta["issues_file"]) if meta.get("issues_file") else ""
     toc = "".join(f'<a href="#{sid}">{title}</a>' for sid, title in SECTIONS)
+    if issues_href:
+        toc = f'<a href="{issues_href}" class="issues-link">All issues ›</a>' + toc
+    issues_link_html = (f'<p>Every concern, gap and violation as one prioritised list, security and data isolation first: '
+                        f'<a href="{issues_href}">all issues</a> (a separate page).</p>' if issues_href else "")
     legend = ('<p class="tag"><span class="f">●</span> good &nbsp; <span class="p">◐</span> partial &nbsp; '
               '<span class="b">▲</span> concern &nbsp; <span class="n">?</span> not determinable from the repository &nbsp; '
               '<span class="n">–</span> not applicable</p>')
@@ -1328,6 +1554,94 @@ def render_html(a: dict, meta: dict) -> str:
         + (f'<div class="callout info"><b>Could a newcomer change it safely?</b> {rich(mt["verdict"])}</div>' if mt["verdict"] else "")
         + hot_html + measured_html + f'<h3>Findings</h3>{legend}{findings_table(mt["findings"])}</section>')
 
+    ob = a["observability"]
+    om = ob.get("measured") or {}
+    obs_measured = ""
+    if om:
+        lib = _table(["Logging, telemetry and tracing libraries", "Files"], [[esc(x["name"]), x["files"]] for x in om.get("logging_libraries") or []], "None found.")
+        un = om.get("unstructured_logging") or {}
+        sw = om.get("swallowed_exceptions") or {}
+        se = om.get("security_event_logging") or {}
+        infra = om.get("infrastructure") or {}
+        yes_no = lambda v: "yes" if v else "no"
+        scale = _table(["Measure (approximate)", "Value"], [
+            ["Production files scanned", om.get("production_files_scanned", 0)],
+            ["Unstructured logging calls (print, console, Console.WriteLine)", un.get("total", 0)],
+            ["Log messages built with string interpolation", om.get("interpolated_log_messages", 0)],
+            ["Swallowed exceptions (empty or silent handlers)", sw.get("total", 0)],
+            ["Generic catch-all handlers", om.get("generic_catch_handlers", 0)],
+            ["Log calls that may carry sensitive data / personal data", f"{(om.get('sensitive_data_in_log_calls_possible') or {}).get('total', 0)} / {(om.get('personal_data_in_log_calls_possible') or {}).get('total', 0)}"],
+            ["Authentication files / of which log something", f"{se.get('auth_related_files', 0)} / {se.get('of_which_with_a_logging_call', 0)}"],
+            ["Impersonation files / of which log or audit", f"{se.get('impersonation_files', 0)} / {se.get('impersonation_files_with_logging_or_audit', 0)}"],
+            ["Correlation id markers (kinds found)", ", ".join(x["name"] for x in om.get("correlation_markers") or []) or "none"],
+            ["Audit patterns (kinds found)", ", ".join(x["name"] for x in om.get("audit_patterns") or []) or "none"],
+            ["Debug or trace level in production configuration", ", ".join(om.get("debug_or_trace_level_in_production_config") or []) or "none"],
+            ["Infrastructure code: retention (days) / diagnostics / alert rules / workspaces / immutability",
+             f"{', '.join(map(str, infra.get('retention_values_in_days') or [])) or 'not set'} / {yes_no(infra.get('diagnostic_settings'))} / {infra.get('alert_rules', 0)} / {infra.get('log_workspaces', 0)} / {yes_no(infra.get('immutability_settings'))}"]])
+        swallowed_files = _table(["Files with most swallowed exceptions", "Count"], [[_code(x["file"]), x["count"]] for x in (sw.get("top_files") or [])[:6]], "None found.")
+        sens_files = _table(["Files with log calls that may carry sensitive data", "Count"],
+                            [[_code(x["file"]), x["count"]] for x in ((om.get("sensitive_data_in_log_calls_possible") or {}).get("top_files") or [])[:6]], "None found.")
+        obs_measured = ('<h3>Measured by the harness</h3><p class="tag">Approximate counts and file names, never the matched text. They tell the scout what to read; the findings below '
+                        'are its judgement after reading it.</p><div class="grid g2"><div>' + scale + "</div><div>" + lib + "</div></div>" + swallowed_files + sens_files)
+    trace_html = ""
+    if ob["audit_trace"]:
+        rows = "".join(f'<tr data-status="{t["status"]}"><td class="c">{STATUS_ICON[t["status"]]}</td><td><b>{rich(t["operation"])}</b></td><td>{esc(t["audited"])}</td>'
+                       f'<td>{rich(t["recorded"])}</td><td>{rich(t["stored"])}</td><td>{evidence_cell(t)}</td></tr>' for t in ob["audit_trace"])
+        trace_html = ('<h3>Audit trace: the most sensitive operations</h3><p class="tag">Each operation was followed through the code: is an audit record written, what does it hold, '
+                      'where is it stored.</p><div class="scroll"><table class="findings"><thead><tr><th class="c">Status</th><th>Operation</th><th>Audited</th><th>What is recorded</th>'
+                      f'<th>Where it is stored</th><th>Evidence</th></tr></thead><tbody>{rows}</tbody></table></div>')
+    observability_html = (
+        f'<section id="observability"><h2>{SECTIONS[11][1]} {_rating_html(ob["rating"])}</h2><p>{rich(ob["summary"])}</p>{note(ob)}'
+        + (f'<div class="callout info"><b>Could the team see, diagnose and reconstruct what happened?</b> {rich(ob["verdict"])}</div>' if ob["verdict"] else "")
+        + trace_html + obs_measured + f'<h3>Findings</h3>{legend}{findings_table(ob["findings"])}</section>')
+
+    sp = a["separation"]
+    separation_html = ""
+    if sp["endpoints"] or sp["code"] or sp["coverage"]:
+        VERDICT_TEXT = {"ok": "separated", "public": "public by design", "risk": "at risk", "violation": "violation", "unknown": "not determined"}
+        rank = {"violation": 0, "risk": 1, "unknown": 2, "ok": 3, "public": 4}
+        counts = {v: sum(1 for e in sp["endpoints"] if e["verdict"] == v) for v in VERDICT_TEXT}
+        cov = sp["coverage"]
+        tally = _table(["Endpoints", "Count"], [[f"{STATUS_ICON[SEP_STATUS[v]]} {VERDICT_TEXT[v]}", counts[v]] for v in ("violation", "risk", "unknown", "ok", "public")]
+                       + [["<b>All endpoints found</b>", f"<b>{len(sp['endpoints'])}</b>"], ["Audited by reading the code", cov.get("audited", 0)]])
+        gap = ""
+        if cov.get("failed_batches") or cov.get("over_limit"):
+            gap = (f'<div class="callout warn"><b>Not everything was audited:</b> {cov.get("failed_batches", 0)} batch(es) failed and {cov.get("over_limit", 0)} endpoint(s) were over the limit. '
+                   f'Those endpoints are listed as "not determined", never as separated. Re-run with <code>--only separation</code> to try again.</div>')
+
+        def loc(x: dict) -> str:
+            return f"{x['file']}:{x['line']}" if x.get("line") not in ("", None) else x["file"]
+
+        def declared(e: dict) -> str:
+            text = "anonymous" if e["anonymous"] else (", ".join(e["markers"]) or "authorize") if e["authorize"] else "nothing declared"
+            return esc(text) + (' <span class="pill">webhook</span>' if e["webhook"] else "")
+
+        def vcell(e: dict) -> str:
+            sev = f" · {e['severity']}" if e["verdict"] in ("violation", "risk") else ""
+            return f'{STATUS_ICON[e["status"]]}<br><span class="tag">{VERDICT_TEXT[e["verdict"]]}{sev}</span>'
+
+        ep_rows = "".join(
+            f'<tr data-status="{e["status"]}"><td class="c">{vcell(e)}</td><td><b>{esc(e["method"])}</b> {_code(e["route"])}<br><span class="tag">{esc(e["name"])}</span></td>'
+            f'<td>{_code(loc(e))}</td><td>{declared(e)}</td><td>{rich(e["authentication"])}<br>{rich(e["authorization"])}</td><td>{rich(e["tenant_source"])}</td>'
+            f'<td>{rich(e["object_check"])}</td><td>{rich(e["data_scope"])}</td><td>{rich(e["user_level"])}</td><td>{rich(e["summary"])}</td><td>{evidence_cell(e)}</td></tr>'
+            for e in sorted(sp["endpoints"], key=lambda e: rank[e["verdict"]]))
+        ep_table = ('<div class="scroll"><table class="findings wide"><thead><tr><th class="c">Verdict</th><th>Endpoint</th><th>Where</th><th>Declared</th><th>Authentication and authorization</th>'
+                    '<th>Tenant comes from</th><th>Object check</th><th>Data scope</th><th>User level</th><th>Why</th><th>Evidence</th></tr></thead>'
+                    f'<tbody>{ep_rows}</tbody></table></div>') if ep_rows else '<p class="n">No endpoints were found.</p>'
+        code_rows = "".join(
+            f'<tr data-status="{c["status"]}"><td class="c">{STATUS_ICON[c["status"]]}<br><span class="tag">{c["verdict"]} · {c["severity"]}</span></td><td>{_code(loc(c))}</td>'
+            f'<td>{esc(c["kind"])}</td><td>{rich(c["why"])}</td><td>{evidence_cell(c)}</td></tr>' for c in sorted(sp["code"], key=lambda c: rank[c["verdict"]]))
+        code_table = ('<h3>Code that violates data separation</h3><p class="tag">Code outside the endpoints that the auditors read and found unscoped: repositories, services, jobs, helpers.</p>'
+                      '<div class="scroll"><table class="findings wide"><thead><tr><th class="c">Verdict</th><th>Where</th><th>Kind</th><th>Why</th><th>Evidence</th></tr></thead>'
+                      f'<tbody>{code_rows}</tbody></table></div>') if code_rows else ""
+        separation_html = (
+            f'<section id="separation"><h2>{SECTIONS[12][1]}</h2><p>{esc(sp["summary"])}</p>'
+            '<p class="tag">Every endpoint the harness found was audited by reading its handler and following the call into the data access: is the caller authenticated and authorized, '
+            'where does the tenant come from, is the object checked against it, is the data access scoped, and does the user stay within their role. '
+            f'{STATUS_ICON["good"]} separated &nbsp; {STATUS_ICON["partial"]} at risk &nbsp; {STATUS_ICON["concern"]} violation &nbsp; {STATUS_ICON["unknown"]} not determined &nbsp; '
+            f'{STATUS_ICON["n/a"]} public by design. The search and the status filter above apply to these tables.</p>{gap}'
+            f'<div class="grid g2"><div>{tally}</div></div>{code_table}<h3>All endpoints</h3>{ep_table}</section>')
+
     cli_note = (" The specialists could also query the repository's forge, Azure (management plane only) and Helm with the read-only <code>gh</code>, <code>glab</code>, <code>az</code> and <code>helm</code> CLIs using your logged-in credentials; secrets, keys, tokens, logs and data-plane access are blocked. Evidence marked <b>live</b> reflects those systems at generation time, not the repository snapshot."
                 if meta.get("cli") else "")
 
@@ -1419,8 +1733,13 @@ def render_html(a: dict, meta: dict) -> str:
 
 {maintainability_html}
 
+{observability_html}
+
+{separation_html}
+
 <section id="risks">
-<h2>{SECTIONS[11][1]}</h2>
+<h2>{SECTIONS[13][1]}</h2>
+{issues_link_html}
 <div class="callout warn"><b>Risks</b><ol>{risks}</ol></div>
 <div class="callout info"><b>Recommendations</b><ol>{recs}</ol></div>
 </section>
@@ -1440,19 +1759,29 @@ def render_html(a: dict, meta: dict) -> str:
 
 # --------------------------------------------------------------------------------------------------
 
+def _link(target: Path, source: Path) -> str:
+    """A relative link from the page `source` to the file `target` (both are written next to each other by default)."""
+    try:
+        return os.path.relpath(target.resolve(), source.resolve().parent).replace("\\", "/")
+    except ValueError:   # another drive: fall back to the file name
+        return target.name
+
+
 def _names(raw: str | None) -> set[str]:
     names = {x.strip().lower() for x in (raw or "").split(",") if x.strip()}
-    unknown = names - set(SCOUTS)
+    unknown = names - set(SCOUTS) - {"separation"}
     if unknown:
-        raise ValueError(f"unknown scout(s): {', '.join(sorted(unknown))} (choose from {', '.join(SCOUTS)})")
+        raise ValueError(f"unknown scout(s): {', '.join(sorted(unknown))} (choose from {', '.join(SCOUTS)}, separation)")
     return names
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Scout a repository with twelve parallel headless Claude specialists: what it does and how it is built and run.")
+    ap = argparse.ArgumentParser(description="Scout a repository with thirteen parallel headless Claude specialists: what it does and how it is built and run.")
     ap.add_argument("path", help="path to the repository (Windows, macOS or Linux; ~ is expanded)")
     ap.add_argument("--out", help="HTML output file (default: repo-scout-<repo>.html in the current directory)")
     ap.add_argument("--json", dest="json_out", help="also write the briefing as JSON")
+    ap.add_argument("--issues", help="where to write the issues page (default: next to the report, <report>-issues.html)")
+    ap.add_argument("--no-issues", action="store_true", help="do not write the issues page")
     ap.add_argument("--md", help="also write the briefing as a Markdown document (with Mermaid diagrams)")
     ap.add_argument("--c4", help="also write the C4 model (system, people, containers, external systems, deployment) as a Structurizr DSL file")
     ap.add_argument("--model", help="model alias or id for claude -p (default: your Claude Code default)")
@@ -1464,6 +1793,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--skip", help="do not run these scouts (they are taken from the last run when available)")
     ap.add_argument("--reuse", action="store_true", help="take every scout that already has a result from the last run instead of running it again")
     ap.add_argument("--parts-dir", help="where each scout's result is kept (default .cache/repo-scout/<repo>)")
+    ap.add_argument("--no-endpoint-audit", action="store_true", help="do not audit every endpoint for data separation (the audit costs about one model call per 25 endpoints)")
+    ap.add_argument("--endpoint-batch", type=int, default=25, help="endpoints per auditor (default 25)")
+    ap.add_argument("--max-endpoints", type=int, default=600, help="audit at most this many endpoints (default 600); the rest is listed as not audited")
     ap.add_argument("--no-cli", action="store_true",
                     help="do not let the scouts query GitHub, GitLab, Azure or Helm with gh, glab, az and helm (default: use whichever is installed)")
     ap.add_argument("--dump-raw", help="directory for the raw `claude -p` output of every scout attempt (for debugging)")
@@ -1486,7 +1818,7 @@ def main(argv: list[str] | None = None) -> int:
         parts_dir = Path(args.parts_dir) if args.parts_dir else Path(".cache") / "repo-scout" / slug
         try:
             raw, info = run_all(repo, args.model, args.max_turns, args.timeout, args.jobs, not args.no_cli, only, skip, args.reuse,
-                                parts_dir, Path(args.dump_raw) if args.dump_raw else None, args.scope or "")
+                                parts_dir, Path(args.dump_raw) if args.dump_raw else None, args.scope or "", not args.no_endpoint_audit, args.endpoint_batch, args.max_endpoints)
         except RuntimeError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
@@ -1494,8 +1826,10 @@ def main(argv: list[str] | None = None) -> int:
     briefing = normalize(raw)
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
+    issues_path = None if args.no_issues else (Path(args.issues) if args.issues else out.with_name(out.stem + "-issues.html"))
     meta = {"generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "model": args.model,
-            "cli": not args.no_cli and not args.from_json, "failed": info.get("failed") or [], "scope": scope_rel}
+            "cli": not args.no_cli and not args.from_json, "failed": info.get("failed") or [], "scope": scope_rel,
+            "issues_file": _link(issues_path, out) if issues_path else ""}
     if args.c4:
         ov = briefing["overview"]
         Path(args.c4).write_text(dg.structurizr_dsl(briefing["repo"]["name"], ov["headline"] or ov["purpose"], briefing["architecture"],
@@ -1503,9 +1837,13 @@ def main(argv: list[str] | None = None) -> int:
     out.write_text(render_html(briefing, meta), encoding="utf-8")
     if args.md:
         Path(args.md).write_text(ex.to_markdown(briefing, meta), encoding="utf-8")
+    n_issues = ""
+    if issues_path:
+        issues_path.write_text(si.render_issues_html(briefing, {**meta, "report_file": _link(out, issues_path)}, CSS + dg.CSS), encoding="utf-8")
+        n_issues = f"; {len(si.collect(briefing)[0])} issues in {issues_path.resolve()}"
     cost = f" (cost ${info['cost_usd']:.2f})" if info else ""
     miss = f"; NOT ASSESSED: {', '.join(info['failed'])}" if info.get("failed") else ""
-    print(f"Wrote {out.resolve()}{cost}{miss}")
+    print(f"Wrote {out.resolve()}{cost}{n_issues}{miss}")
     return 1 if info.get("failed") and len(info["failed"]) >= len(SCOUTS) else 0
 
 

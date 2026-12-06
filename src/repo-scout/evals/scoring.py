@@ -58,6 +58,16 @@ def _measure(briefing: dict, exp: dict) -> tuple[bool, str]:
         ev = briefing.get("evidence_check") or {}
         missing = ev.get("paths_missing", 0)
         return missing <= exp["max_missing"], f"{missing} of {ev.get('paths_checked', 0)} cited paths not found"
+    if kind == "coverage":
+        c = (briefing.get("separation") or {}).get("coverage") or {}
+        found, audited = c.get("found", 0), c.get("audited", 0)
+        return found >= exp["min_found"] and audited == found, f"{audited} of {found} endpoints audited"
+    if kind == "endpoint_verdict":
+        rows = [e for e in (briefing.get("separation") or {}).get("endpoints") or []
+                if re.search(exp["route"], e.get("route", "")) and (not exp.get("method") or e.get("method") == exp["method"])]
+        if not rows:
+            return False, "the endpoint is not in the audit"
+        return all(e["verdict"] in exp["allowed"] for e in rows), "; ".join(f"{e['method']} {e['route']} = {e['verdict']}" for e in rows)[:200]
     if kind == "min_value":
         value = resolve(briefing, exp["path"])
         return isinstance(value, (int, float)) and value >= exp["min"], f"{exp['path'].rsplit('.', 1)[-1]} = {value}"

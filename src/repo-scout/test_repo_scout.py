@@ -257,7 +257,7 @@ class CommandTests(unittest.TestCase):
 
     def test_every_scout_has_an_agent_file_and_the_sections_cover_the_schema(self):
         self.assertEqual(sorted(a for a, _ in rs.SCOUTS.values()), [a.stem for a in self.agents()])
-        self.assertEqual(len(rs.SCOUTS), 12)
+        self.assertEqual(len(rs.SCOUTS), 13)
         covered = {f for _, fields in rs.SCOUTS.values() for f in fields} | set(rs.SYNTH_FIELDS)
         self.assertEqual(set(rs.SCHEMA["required"]) - covered, set())
         self.assertEqual(covered - set(rs.SCHEMA["properties"]), set())
@@ -351,6 +351,75 @@ class CommandTests(unittest.TestCase):
         self.assertNotIn("maintainability", base)
         self.assertIn("maintainability", maint)
         self.assertNotIn("secret_scan", maint)
+
+    def test_aspects_written_in_capitals_are_shown_as_labels(self):
+        n = rs.normalize({"data_isolation": {"levels": [
+            {"aspect": "JOBS AND MESSAGING", "status": "concern", "finding": "f", "evidence": ""}, {"aspect": "DATABASE", "status": "partial", "finding": "f", "evidence": ""},
+            {"aspect": "API", "status": "good", "finding": "f", "evidence": ""}, {"aspect": "TLS", "status": "good", "finding": "f", "evidence": ""},
+            {"aspect": "OWASP", "status": "good", "finding": "f", "evidence": ""}, {"aspect": "A01 Broken Access Control", "status": "good", "finding": "f", "evidence": ""},
+            {"aspect": "Already fine", "status": "good", "finding": "f", "evidence": ""}]}})
+        self.assertEqual([l["aspect"] for l in n["data_isolation"]["levels"]],
+                         ["Jobs and messaging", "Database", "API", "TLS", "OWASP", "A01 Broken Access Control", "Already fine"])
+
+    def test_the_observability_scout_traces_sensitive_operations_through_the_code(self):
+        text = (rs.PLUGIN_DIR / "agents" / "observability-scout.md").read_text(encoding="utf-8")
+        for needle in ("FACTS.observability", "AUDIT TRACE", "most sensitive operations", "CORRELATION", "TAMPER-EVIDENCE AND RETENTION", "ATTRIBUTION",
+                       "SENSITIVE AND PERSONAL DATA IN LOGS", "DOCUMENTATION IS NOT EVIDENCE", "Live checks for OBSERVABILITY AND AUDIT", "never query the logs"):
+            self.assertIn(needle, text)
+        self.assertEqual(rs.SCOUTS["observability"], ("observability-scout", ("observability",)))
+        self.assertIn("a dedicated scout reviews logging", (rs.PLUGIN_DIR / "agents" / "resilience-scout.md").read_text(encoding="utf-8"))
+
+    def test_only_the_observability_scout_gets_the_observability_measurements_and_log_queries_stay_blocked(self):
+        import scout_facts
+        facts = {"tests": {}, "secret_scan": {"hits": []}, "languages_by_file_count": [], "git_activity": {}, "maintainability": {"x": 1}, "observability": {"y": 1}}
+        base = scout_facts.format_facts(facts, exclude=("maintainability", "observability"))
+        self.assertNotIn("observability", base)
+        self.assertIn("observability", scout_facts.format_facts(facts, only=("languages_by_file_count", "git_activity", "observability")))
+        self.assertIn("Bash(az monitor log-analytics workspace show:*)", rs.CLI_READ_TOOLS)         # retention is management plane
+        self.assertNotIn("Bash(az monitor log-analytics query:*)", rs.CLI_READ_TOOLS)
+        denied = " ".join(rs.CLI_DENY)
+        self.assertIn("az monitor log-analytics query", denied)                                      # the logs themselves
+        self.assertIn("az monitor log-analytics workspace get-shared-keys", denied)                  # and the keys
+
+    def test_observability_section_audit_trace_rating_and_issues(self):
+        measured = {"production_files_scanned": 100, "logging_libraries": [{"name": "Serilog", "files": 3}], "unstructured_logging": {"total": 40, "top_files": []},
+                    "swallowed_exceptions": {"total": 120, "top_files": [{"file": "src/<x>.cs", "count": 9}]},
+                    "sensitive_data_in_log_calls_possible": {"total": 4, "top_files": [{"file": "src/Login.cs", "count": 4}]}, "personal_data_in_log_calls_possible": {"total": 1},
+                    "security_event_logging": {"auth_related_files": 10, "of_which_with_a_logging_call": 2, "impersonation_files": 1, "impersonation_files_with_logging_or_audit": 0},
+                    "correlation_markers": [], "audit_patterns": [], "infrastructure": {"retention_values_in_days": [], "alert_rules": 0}}
+        raw = {"observability": {"rating": 5, "summary": "s", "verdict": "Nobody would notice <b>abuse</b>",
+                                 "audit_trace": [{"operation": "Impersonate a customer", "audited": "no", "recorded": "", "stored": "", "evidence": "app/main.py:30"},
+                                                 {"operation": "Export <i>all</i> invoices", "audited": "partly", "recorded": "route only", "stored": "app log", "evidence": "app/main.py:20"},
+                                                 {"operation": "Refund", "audited": "yes", "recorded": "who, amount", "stored": "audit table", "evidence": "app/pay.py"},
+                                                 {"operation": "Delete tenant", "audited": "weird"}, {"audited": "no"}],
+                                 "findings": [{"aspect": f"a{i}", "status": "good", "finding": "f", "evidence": ""} for i in range(8)], "measured": measured}}
+        n = rs.normalize(raw)
+        ob = n["observability"]
+        self.assertEqual([t["status"] for t in ob["audit_trace"]], ["concern", "partial", "good", "unknown"])
+        self.assertEqual(ob["rating"], 3.0)   # eight good findings, but a sensitive operation has no audit record and 120 exceptions are swallowed
+        self.assertIn("capped at 3", ob["rating_note"])
+        out = rs.render_html(n, {"generated": "now"})
+        for text in ("12. Logging, observability &amp; audit", "Audit trace: the most sensitive operations", "Impersonate a customer", "Measured by the harness",
+                     "Could the team see, diagnose and reconstruct what happened?", "Files with log calls that may carry sensitive data", "Logging &amp; audit"):
+            self.assertIn(text, out)
+        self.assertNotIn("<b>abuse</b>", out)
+        self.assertNotIn("<i>all</i>", out)
+        self.assertNotIn("src/<x>.cs", out)
+        self.assertIn('data-status="concern"', out)           # the audit trace rows take part in the status filter
+        import scout_issues, scout_export
+        issues, _ = scout_issues.collect(n)
+        mine = {i["title"]: i["severity"] for i in issues if i["section"] == "observability"}
+        self.assertEqual(mine["No audit record: Impersonate a customer"], "high")
+        self.assertEqual(mine["Partly audited: Export <i>all</i> invoices"], "medium")
+        self.assertNotIn("Refund", " ".join(mine))
+        order = [k for k, _ in scout_issues.SECTIONS]
+        self.assertEqual(order[:3], ["security", "data_isolation", "observability"])
+        md = scout_export.to_markdown(n, {"generated": "now"})
+        for text in ("## 12. Logging, observability and audit 3/5", "### Audit trace: the most sensitive operations", "Impersonate a customer"):
+            self.assertIn(text, md)
+        empty = rs.normalize({})
+        self.assertEqual(empty["observability"]["audit_trace"], [])
+        self.assertNotIn("Audit trace: the most sensitive", rs.render_html(empty, {"generated": "now"}))
 
     def test_secret_scan_and_synthesis_rules(self):
         text = (rs.PLUGIN_DIR / "agents" / "security-scout.md").read_text(encoding="utf-8")
