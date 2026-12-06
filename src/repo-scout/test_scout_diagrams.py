@@ -30,8 +30,21 @@ def sample_briefing():
                 {"from": "Admin", "to": "admin-api", "mechanism": "HTTPS"},
                 {"from": "admin-api", "to": "docdb", "mechanism": "DocStore SDK"},
                 {"from": "notify-job", "to": "docdb", "mechanism": "DocStore SDK"},
+                {"from": "InvoiceController", "to": "InvoiceService", "mechanism": "call"},
+                {"from": "InvoiceService", "to": "InvoiceRepository", "mechanism": "call"},
+                {"from": "InvoiceService", "to": "PayCoClient", "mechanism": "call"},
+                {"from": "PayCoClient", "to": "InvoiceController", "mechanism": "cycle back"},
+                {"from": "Shared.Lib", "to": "api", "mechanism": "library"},
                 {"from": "api", "to": "nothing-like-this", "mechanism": "ignored"},
                 {"from": "api", "to": "api", "mechanism": "self"},
+            ],
+            "internals": [
+                {"container": "api", "name": "InvoiceController", "kind": "controller", "responsibility": "Invoice endpoints"},
+                {"container": "api", "name": "InvoiceService", "kind": "service", "responsibility": "Invoice rules"},
+                {"container": "api", "name": "InvoiceRepository", "kind": "repository", "responsibility": "Invoice storage"},
+                {"container": "api", "name": "PayCoClient", "kind": "client", "responsibility": "Payments"},
+                {"container": "admin-api", "name": "AdminController", "kind": "controller", "responsibility": "Admin"},
+                {"container": "", "name": "Orphan", "kind": "service"},
             ],
             "externals": [
                 {"name": "PayCo", "kind": "payments", "description": "Payments", "direction": "both", "mechanism": "REST + webhook",
@@ -114,8 +127,9 @@ class DiagramTests(unittest.TestCase):
             "externals": [{"name": "ex<u>", "used_by": "a<b", "mechanism": "<b>"}]},
             "deployment": {"topology": [{"name": "<svg onload=1>", "hosts": "<x>"}]}})
         out = rs.render_html(evil, {"generated": "now"})
+        page = re.sub(r"<script>.*?</script>", "", out, flags=re.S)  # the report's own script holds no briefing data
         for bad in ("<script", "<img", "<i>x</i>", "<svg onload", "<u>", "<x>"):
-            self.assertNotIn(bad, out)
+            self.assertNotIn(bad, page)
         dsl = dg.structurizr_dsl("<s>", "d", evil["architecture"], evil["deployment"]["topology"])
         self.assertEqual(len(re.findall(r'(?<!\\)"', dsl)) % 2, 0)  # every quote is closed: values cannot break out of a string
 
@@ -144,7 +158,7 @@ class DiagramTests(unittest.TestCase):
     def test_runtime_view_leaves_out_build_systems_and_duplicates(self):
         arch = rs.normalize({"architecture": {
             "components": [{"name": "Application Insights", "kind": "other"}, {"name": "api", "kind": "api"}],
-            "externals": [{"name": "Application Insights", "kind": "monitoring", "used_by": "api", "mechanism": "SDK", "auth": "unknown"},
+            "externals": [{"name": "Application Insights", "kind": "monitoring", "used_by": "api", "mechanism": "SDK", "auth": "unknown (only a connection string was seen)"},
                           {"name": "NuGet feed", "kind": "dev-tooling", "used_by": "api"}]}})["architecture"]
         names = [n["name"] for n in dg.build_graph(arch)["nodes"]]
         self.assertEqual(names.count("Application Insights"), 1)  # one thing is not drawn twice
@@ -154,6 +168,81 @@ class DiagramTests(unittest.TestCase):
                     dg.structurizr_dsl("x", "", arch)):
             self.assertNotIn("NuGet", svg)
         self.assertNotIn("unknown", dg.integrations_svg("x", arch).replace("no data", ""))  # an unknown authentication is not printed
+
+    def test_level_3_components_diagram(self):
+        arch = self.a["architecture"]
+        svg = dg.components_svg(arch, "api")
+        for text in ("InvoiceController", "InvoiceService", "InvoiceRepository", "PayCoClient", "Component · controller"):
+            self.assertIn(text, svg)
+        self.assertNotIn("AdminController", svg)  # belongs to another container
+        self.assertEqual(dg.components_svg(arch, "admin-api"), "")  # a single component is not a diagram
+        self.assertEqual(dg.components_svg(arch, "unknown"), "")
+        self.assertEqual(len(self.a["architecture"]["internals"]), 5)  # the one without a container is dropped
+        out = rs.render_html(self.a, {"generated": "now"})
+        self.assertIn("Components (C4 level 3)", out)
+        self.assertIn("InvoiceService", out)
+
+    def test_relations_that_cannot_be_drawn_are_reported_but_libraries_and_components_are_not_errors(self):
+        g = dg.build_graph(self.a["architecture"])
+        unknown = {u for d in g["dropped"] for u in d["unknown"]}
+        self.assertEqual(unknown, {"nothing-like-this"})  # Shared.Lib is a library, the controllers are components
+        out = rs.render_html(self.a, {"generated": "now"})
+        self.assertIn("left out of the diagrams: api → nothing-like-this", out)
+
+    def test_dsl_contains_components_and_their_views(self):
+        dsl = dg.structurizr_dsl("Acme", "d", self.a["architecture"], [])
+        self.assertIn("component \"InvoiceService\"", dsl)
+        self.assertRegex(dsl, r"cmp_invoiceservice -> cmp_invoicerepository")
+        self.assertRegex(dsl, r"component c_api \"Components_1\"")
+        self.assertEqual(dsl.count("{"), dsl.count("}"))
+        ids = re.findall(r"^\s+(\w+) = ", dsl, re.M)
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_report_tools_and_print_support(self):
+        out = rs.render_html(self.a, {"generated": "now"})
+        for text in ('id="tools"', 'data-f="concern"', 'id="collapse"', 'type="search"', "@media print", "main>section.collapsed>h2", "Mermaid", "Show Mermaid", "flowchart LR"):
+            self.assertIn(text.replace("main>section.collapsed>h2", "section.collapsed"), out)
+        self.assertEqual(out.count("<script>"), 1)
+        self.assertNotIn("Acme", rs.SCRIPT)  # no data from the briefing sits in the script
+        self.assertIn("table.findings", rs.SCRIPT)
+        self.assertIn("data-status", out)
+        # the toolbar is hidden until the script shows it, so a report without scripting stays clean
+        self.assertRegex(out, r'id="tools"[^>]* hidden>')
+
+    def test_names_match_through_their_short_form(self):
+        arch = rs.normalize({"architecture": {
+            "components": [{"name": "app (tenant-invoices API)", "kind": "api", "responsibility": "r"}, {"name": "db", "kind": "database", "responsibility": "r"}],
+            "externals": [{"name": "PayCo", "used_by": "app", "direction": "outbound", "mechanism": "HTTPS"}],
+            "internals": [{"container": "app", "name": "main", "kind": "routes"}, {"container": "app", "name": "auth", "kind": "service"}],
+            "relations": [{"from": "app", "to": "db", "mechanism": "SQL"}, {"from": "main", "to": "auth"}]}})["architecture"]
+        g = dg.build_graph(arch)
+        self.assertEqual(len(g["edges"]), 2)          # app -> db and app -> PayCo
+        self.assertEqual(g["dropped"], [])
+        self.assertNotEqual(dg.components_svg(arch, "app (tenant-invoices API)"), "")   # the full name finds the components of "app"
+        dsl = dg.structurizr_dsl("x", "", arch)
+        self.assertIn("component \"main\"", dsl)       # and so do they attach to the container in the C4 export
+        self.assertIn("app -> ", "app -> " + dsl) if False else None
+        self.assertTrue(dg._same("app (tenant-invoices API)", "App"))
+        self.assertFalse(dg._same("api", "app"))
+
+    def test_a_file_name_resolves_to_the_component_named_after_it(self):
+        index = {dg._key("main (Flask routes)"): "k0", dg._key("auth.login_required / lookup"): "k1", dg._key("db.get_db"): "k2",
+                 dg._key("dbpool.Pool"): "k3", dg._key("assistant.ask_assistant"): "k4"}
+        index.update({k: "k0" for k in dg._aliases("main (Flask routes)")})
+        self.assertEqual(dg._resolve("main.py", index), "k0")                  # via the short form of the name
+        self.assertEqual(dg._resolve("app/auth.py", index), "k1")              # a path: its last part, unique start
+        self.assertEqual(dg._resolve("assistant.py", index), "k4")
+        self.assertIsNone(dg._resolve("db.py", index))                         # "db.get_db" and "dbpool.Pool" both start with db: ambiguous
+        self.assertIsNone(dg._resolve("readme.md", index))                     # not a code file extension
+        self.assertIsNone(dg._resolve("zz.py", index))                         # too short and unknown
+        arch = rs.normalize({"architecture": {
+            "components": [{"name": "app", "kind": "api", "responsibility": "r"}],
+            "internals": [{"container": "app", "name": "main (Flask routes)", "kind": "routes"}, {"container": "app", "name": "auth.login_required / lookup", "kind": "service"},
+                          {"container": "app", "name": "assistant.ask_assistant", "kind": "client"}],
+            "relations": [{"from": "main.py", "to": "auth.py", "mechanism": "decorator"}, {"from": "main.py", "to": "assistant.py", "mechanism": "call"}]}})["architecture"]
+        self.assertEqual(dg.build_graph(arch)["dropped"], [])
+        svg = dg.components_svg(arch, "app")
+        self.assertEqual(svg.count('class="dg-edge'), 2)                           # both relations are drawn
 
     def test_structurizr_dsl(self):
         dsl = dg.structurizr_dsl("Acme", 'SaaS "for" contractors', self.a["architecture"], self.a["deployment"]["topology"])

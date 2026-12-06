@@ -33,6 +33,9 @@ import threading
 from pathlib import Path
 
 import scout_diagrams as dg
+import scout_export as ex
+import scout_facts
+import scout_quality
 
 HERE = Path(__file__).resolve().parent
 PLUGIN_DIR = HERE / "plugin"
@@ -219,6 +222,12 @@ SCHEMA = {
                     "type": "array",
                     "items": {"type": "object", "properties": {"name": _STR, "description": _STR}, "required": ["name"]},
                 },
+                "internals": {
+                    "type": "array",
+                    "items": {"type": "object",
+                              "properties": {"container": _STR, "name": _STR, "kind": _STR, "responsibility": _STR, "location": _STR},
+                              "required": ["container", "name"]},
+                },
                 "externals": {
                     "type": "array",
                     "items": {"type": "object",
@@ -251,7 +260,7 @@ SCHEMA = {
                                "properties": {"name": _STR, "kind": {"enum": list(TOPO_KINDS)}, "technology": _STR, "parent": _STR,
                                               "hosts": _STR, "source": {"enum": list(TOPO_SOURCES)}, "notes": _STR},
                                "required": ["name"]}}},
-            "required": ["summary", "findings"],
+            "required": ["summary", "findings", "topology"],
         },
         "security": _SECURITY,
         "data_isolation": _ISOLATION,
@@ -503,7 +512,7 @@ def _strip_credentials(url: str) -> str:
     return re.sub(r"(?<=://)[^/@\s]+@", "", url)
 
 
-def orient(repo: Path) -> str:
+def orient(repo: Path, scope: str = "") -> str:
     """Cheap, deterministic orientation for the scouts: nothing here needs a model."""
     def git(*args: str) -> str:
         try:
@@ -511,7 +520,7 @@ def orient(repo: Path) -> str:
             return r.stdout.strip() if r.returncode == 0 else ""
         except (OSError, subprocess.TimeoutExpired):
             return ""
-    lines = [f"Repository: {repo}"]
+    lines = [f"Repository: {repo}" + (f"; scope: {scope}" if scope else "")]
     if git("rev-parse", "--is-inside-work-tree") == "true":
         first = git("log", "--max-parents=0", "--format=%as").splitlines()
         lines += [f"Commits: {git('rev-list', '--count', 'HEAD')}; first {first[-1] if first else '?'}, last {git('log', '-1', '--format=%as')}",
@@ -531,9 +540,15 @@ def orient(repo: Path) -> str:
     return "\n".join(lines)
 
 
-def scout_prompt(body: str, repo: Path, orientation: str, cli_line: str) -> str:
-    return (f"{body}\n\n---\nTASK\nScout the repository at {repo}, your working directory. Orientation gathered by the harness:\n"
-            f"{orientation}\nToday's date: {dt.date.today().isoformat()}.\n{cli_line}\n"
+def scout_prompt(body: str, repo: Path, orientation: str, cli_line: str, facts_text: str = "", scope: str = "") -> str:
+    where = (f"Scout ONLY the folder `{scope}` of the repository at {repo}; your working directory is that folder. Judge that part of the "
+             f"repository. Shared files outside it (a parent Directory.Build.props, shared libraries) may be read when this part depends on "
+             f"them, and you then say so." if scope else f"Scout the repository at {repo}, your working directory.")
+    facts = ("\nFACTS gathered by the harness with deterministic scans (exact: do not repeat these scans, interpret and verify them). "
+             "The secret scan lists files and kinds only: classify each listed file by reading it WITHOUT printing the value (a real credential, "
+             f"an ingestion-only or public key, a test dummy or a placeholder).\n{facts_text}\n" if facts_text else "")
+    return (f"{body}\n\n---\nTASK\n{where} Orientation gathered by the harness:\n"
+            f"{orientation}{facts}\nToday's date: {dt.date.today().isoformat()}.\n{cli_line}\n"
             "Your instructions above describe a plain-text report with headed lists of lines. Return the same content as the "
             "structured result instead: each heading becomes the matching field and each line one object of the matching array. "
             "Cover only your own area. Finish by returning the structured result.")
@@ -577,14 +592,33 @@ def merge_parts(parts: dict[str, dict], synth: dict) -> tuple[dict, list[str]]:
     return merged, failed
 
 
+def resolve_scope(repo: Path, scope: str) -> tuple[Path, str]:
+    """A folder inside the repository to scout instead of the whole tree (one deployable unit of a monorepo)."""
+    if not scope.strip():
+        return repo, ""
+    sub = (repo / scope.strip().strip('"').strip("'")).resolve()
+    try:
+        rel = sub.relative_to(repo)
+    except ValueError:
+        raise ValueError(f"--scope must be a folder inside the repository: {sub}")
+    if not sub.is_dir():
+        raise ValueError(f"--scope is not a folder: {sub}")
+    return sub, str(rel).replace("\\", "/")
+
+
 def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: int, cli: bool, only: set[str], skip: set[str],
-            reuse: bool, parts_dir: Path, dump_dir: Path | None) -> tuple[dict, dict]:
-    """Run the scouts in parallel, then the synthesis. Returns (briefing, info)."""
+            reuse: bool, parts_dir: Path, dump_dir: Path | None, scope: str = "") -> tuple[dict, dict]:
+    """Run the scouts in parallel, then the synthesis. Returns (briefing, info). `scope` is a folder inside the repository."""
+    root, scope = resolve_scope(repo, scope)
     parts_dir.mkdir(parents=True, exist_ok=True)
     existing = {n for n in SCOUTS if (parts_dir / f"{n}.json").is_file()}
     to_run, reused = plan_runs(only, skip, reuse, existing)
     parts = {n: json.loads((parts_dir / f"{n}.json").read_text(encoding="utf-8")) for n in reused}
-    orientation = orient(repo)
+    orientation = orient(root, scope) if not scope else orient(root, scope)
+    print("Gathering facts (secret scan, tests, dependencies, delivery)...", file=sys.stderr)
+    facts = scout_facts.gather(root)
+    facts_text = scout_facts.format_facts(facts)
+    (parts_dir / "_facts.json").write_text(json.dumps(facts, indent=2, ensure_ascii=False), encoding="utf-8")
     available = [n for n in CLI_NAMES if shutil.which(n)] if cli else []
     cli_line = (f"Available CLIs for read-only deep dives: {', '.join(available) or 'none installed'}." if cli
                 else "CLI deep dives are disabled: do not use gh, glab, az or helm.")
@@ -600,8 +634,8 @@ def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: i
         agent, fields = SCOUTS[name]
         try:
             tools, body = load_agent(agent)
-            data, info = run_claude(name, scout_prompt(body, repo, orientation, cli_line), section_schema(fields),
-                                    allowed_tools(tools, cli), repo, model, max_turns, timeout, dump_dir)
+            data, info = run_claude(name, scout_prompt(body, root, orientation, cli_line, facts_text, scope), section_schema(fields),
+                                    allowed_tools(tools, cli), root, model, max_turns, timeout, dump_dir)
             parts[name] = data
             (parts_dir / f"{name}.json").write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
             costs[name] = info
@@ -627,13 +661,15 @@ def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: i
                   + "NOT ASSESSED (specialist failed or was skipped): " + (", ".join(failed) or "none") + "\n\n"
                   + "SPECIALIST SECTIONS (JSON)\n" + json.dumps(condense(merge_parts(parts, {})[0]), ensure_ascii=False, separators=(",", ":")))
         try:
-            synth, info = run_claude("synthesis", prompt, section_schema(SYNTH_FIELDS), tools, repo, model, 40, min(timeout, 900), dump_dir)
+            synth, info = run_claude("synthesis", prompt, section_schema(SYNTH_FIELDS), tools, root, model, 40, min(timeout, 900), dump_dir)
             costs["synthesis"] = info
             say(f"  {'synthesis':<12} done  {info['duration_s']:>4}s  ${info['cost_usd']:.2f}  {info['turns']} turns")
         except RuntimeError as e:
             errors["synthesis"] = str(e)
             say(f"  synthesis    FAILED {str(e)[:200]}")
     merged, failed = merge_parts(parts, synth)
+    # every file path a finding cites is looked up in the repository (evidence that does not exist is flagged in the report)
+    merged["evidence_check"] = scout_quality.validate_evidence(merged, scout_facts.tracked_files(repo), [root, repo])
     info = {"cost_usd": sum(c["cost_usd"] for c in costs.values()), "costs": costs, "errors": errors,
             "failed": failed + (["synthesis"] if "synthesis" in errors else []), "ran": to_run, "reused": reused}
     return merged, info
@@ -683,7 +719,8 @@ def _rows(v, fields: tuple[str, ...], required: str = "name") -> list[dict]:
 
 def _findings(v) -> list[dict]:
     return [{"aspect": _s(x.get("aspect")), "status": _pick(x.get("status"), FINDING_STATUS, "unknown"),
-             "finding": _s(x.get("finding")), "evidence": _s(x.get("evidence"))}
+             "finding": _s(x.get("finding")), "evidence": _s(x.get("evidence")),
+             "check": _pick(x.get("check"), ("ok", "partial", "missing", "live", "doc", "none"), ""), "missing": _s(x.get("missing"))}
             for x in _list(v) if isinstance(x, dict) and (_s(x.get("aspect")) or _s(x.get("finding")))]
 
 
@@ -775,7 +812,7 @@ def _isolation(v) -> dict:
 def normalize(data: dict) -> dict:
     """Coerce the briefing into the shape the renderer expects."""
     r, o, a, d, db = (_dict(data.get(k)) for k in ("repo", "overview", "architecture", "deployment", "database"))
-    return {
+    result = {
         "repo": {"name": _s(r.get("name")) or "repository", "kind": _s(r.get("kind")),
                  "default_branch": _s(r.get("default_branch")), "commits": r.get("commits"),
                  "first_commit": _s(r.get("first_commit")), "last_commit": _s(r.get("last_commit"))},
@@ -789,6 +826,7 @@ def normalize(data: dict) -> dict:
         "architecture": {"style": _s(a.get("style")), "summary": _s(a.get("summary")), "flow": _s(a.get("flow")),
                          "patterns": [_s(x) for x in _list(a.get("patterns"))],
                          "actors": _rows(a.get("actors"), ("name", "description")),
+                         "internals": [r for r in _rows(a.get("internals"), ("container", "name", "kind", "responsibility", "location")) if r["container"]],
                          "externals": [{**{f: _s(x.get(f)) for f in ("name", "description", "mechanism", "auth", "used_by", "evidence")},
                                         "kind": _pick(x.get("kind"), EXT_KINDS, "other"),
                                         "direction": _pick(x.get("direction"), DIRECTIONS, "unknown")}
@@ -823,6 +861,8 @@ def normalize(data: dict) -> dict:
                              "priority": _pick(x.get("priority"), SEVERITY, "medium")}
                             for x in _list(data.get("recommendations")) if isinstance(x, dict)],
     }
+    result["evidence_check"] = {k: int(v) for k, v in _dict(data.get("evidence_check")).items() if isinstance(v, (int, float))}
+    return scout_quality.apply_ratings(result)
 
 
 # --------------------------------------------------------------------------------------------------
@@ -893,6 +933,29 @@ td.c,th.c{text-align:center}
 .callout{border-radius:8px;padding:10px 14px;margin:10px 0}
 .callout.good{background:var(--good-soft)}.callout.warn{background:var(--warn-soft)}.callout.bad{background:var(--bad-soft)}.callout.info{background:var(--accent-soft)}
 footer{margin-top:48px;color:var(--muted);font-size:13px}
+.ev{font-size:11.5px;margin-left:4px}.ev.ok{color:var(--good)}.ev.bad{color:var(--bad);font-weight:600}.ev.doc{color:var(--warn)}
+.toolbar{position:sticky;top:0;z-index:5;display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:var(--bg);border-bottom:1px solid var(--border);padding:8px 0;margin:8px 0}
+.toolbar[hidden]{display:none}
+.toolbar input{flex:1 1 220px;min-width:160px;padding:6px 10px;border:1px solid var(--border);border-radius:6px;background:var(--surface);color:var(--text);font:inherit}
+.toolbar button{border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:999px;padding:4px 12px;font:inherit;font-size:13px;cursor:pointer}
+.toolbar button.on{background:var(--accent-soft);border-color:var(--accent)}
+.toolbar .lbl{color:var(--muted);font-size:13px}
+.js main>section>h2{cursor:pointer}
+.js main>section>h2::before{content:"\\25BE ";color:var(--muted)}
+.js main>section.collapsed>h2::before{content:"\\25B8 "}
+main>section.collapsed>*:not(h2){display:none}
+@media print{
+html:root:not([data-theme="print"]){--bg:#fff;--surface:#fff;--surface-2:#f2f2f2;--text:#000;--muted:#444;--border:#bbb;--accent:#1f4e79;--accent-soft:#e6eef7;--good:#1b6b3a;--good-soft:#e5f3ea;--warn:#8a5a00;--warn-soft:#fbf0d9;--bad:#9b2c2c;--bad-soft:#f8e4e4}
+nav.toc,.toolbar{display:none!important}
+main>section.collapsed>*:not(h2){display:block!important}
+main{max-width:none;padding:0}
+a{background:none;color:inherit;padding:0}
+.diagram{overflow:visible}.diagram svg{max-width:100%;height:auto}
+h2,h3,h4{break-after:avoid}
+tr,.card,.pillar,.callout,.verdict{break-inside:avoid}
+table{font-size:11px}
+tr[hidden]{display:table-row!important}
+}
 """
 
 SECTIONS = [("overview", "1. What it does"), ("stack", "2. Tech stack"), ("architecture", "3. Architecture"),
@@ -923,22 +986,61 @@ def _code(x: str) -> str:
     return f"<code>{esc(x)}</code>" if x else ""
 
 
+# The only script in the report. It holds no data from the briefing: it filters and folds what is already on the page.
+SCRIPT = """(function(){
+document.documentElement.classList.add('js');
+var bar=document.getElementById('tools');if(!bar){return;}
+bar.hidden=false;
+var rows=[].slice.call(document.querySelectorAll('table.findings tbody tr'));
+var status='all',query='';
+function apply(){rows.forEach(function(r){
+var okS=status==='all'||r.getAttribute('data-status')===status;
+var okQ=!query||r.textContent.toLowerCase().indexOf(query)>-1;
+r.hidden=!(okS&&okQ);});}
+bar.addEventListener('click',function(e){
+var b=e.target.closest('button');if(!b){return;}
+if(b.getAttribute('data-f')){
+status=b.getAttribute('data-f');
+[].forEach.call(bar.querySelectorAll('[data-f]'),function(x){x.classList.toggle('on',x===b);});
+apply();
+}else if(b.id==='collapse'||b.id==='expand'){
+[].forEach.call(document.querySelectorAll('main > section'),function(s){s.classList.toggle('collapsed',b.id==='collapse');});
+}});
+document.getElementById('q').addEventListener('input',function(e){query=e.target.value.toLowerCase();apply();});
+[].forEach.call(document.querySelectorAll('main > section > h2'),function(h){
+h.tabIndex=0;h.setAttribute('role','button');
+function toggle(){h.parentNode.classList.toggle('collapsed');}
+h.addEventListener('click',toggle);
+h.addEventListener('keydown',function(e){if(e.key==='Enter'||e.key===' '){e.preventDefault();toggle();}});});
+[].forEach.call(document.querySelectorAll('nav.toc a'),function(a){
+a.addEventListener('click',function(){var s=document.getElementById(a.getAttribute('href').slice(1));if(s){s.classList.remove('collapsed');}});});
+})();"""
+
+
+def evidence_cell(f: dict) -> str:
+    cell = rich(f["evidence"])
+    check = f.get("check", "")
+    if check in ("partial", "missing"):
+        cell += f' <span class="ev bad" title="Cited by the scout but not found in the repository">⚠ not found in the repository: {esc(f.get("missing", ""))}</span>'
+    elif check == "ok":
+        cell += ' <span class="ev ok" title="The cited files exist in the repository">✓</span>'
+    elif check == "doc":
+        cell += ' <span class="ev doc" title="Supported only by documentation, which can be outdated">unverified (doc only)</span>'
+    return cell
+
+
 def findings_table(findings: list[dict]) -> str:
-    rows = [[STATUS_ICON[f["status"]], f"<b>{rich(f['aspect'])}</b>", rich(f["finding"]), rich(f["evidence"])] for f in findings]
-    return _status_cells(_table(["Status", "Aspect", "Finding", "Evidence"], rows, "No findings reported."))
-
-
-def _status_cells(table_html: str) -> str:
-    """Center the status icon cells (the first cell of each body row)."""
-    out = table_html.replace("<th>Status</th>", '<th class="c">Status</th>')
-    for icon in STATUS_ICON.values():
-        out = out.replace(f"<tr><td>{icon}</td>", f'<tr><td class="c">{icon}</td>')
-    return out
+    if not findings:
+        return '<p class="n">No findings reported.</p>'
+    rows = "".join(f'<tr data-status="{f["status"]}"><td class="c">{STATUS_ICON[f["status"]]}</td><td><b>{rich(f["aspect"])}</b></td>'
+                   f'<td>{rich(f["finding"])}</td><td>{evidence_cell(f)}</td></tr>' for f in findings)
+    return ('<div class="scroll"><table class="findings"><thead><tr><th class="c">Status</th><th>Aspect</th><th>Finding</th><th>Evidence</th></tr></thead>'
+            f'<tbody>{rows}</tbody></table></div>')
 
 
 def render_html(a: dict, meta: dict) -> str:
     repo, ov, arch = a["repo"], a["overview"], a["architecture"]
-    facts = [("Kind", repo["kind"]), ("Commits", f"{repo['commits']:,}" if isinstance(repo["commits"], int) else ""),
+    facts = [("Scope", meta.get("scope", "")), ("Kind", repo["kind"]), ("Commits", f"{repo['commits']:,}" if isinstance(repo["commits"], int) else ""),
              ("First commit", repo["first_commit"]), ("Last commit", repo["last_commit"]),
              ("Default branch", repo["default_branch"])]
     sub = " · ".join(f"{k}: {esc(v)}" for k, v in facts if v)
@@ -987,6 +1089,18 @@ def render_html(a: dict, meta: dict) -> str:
               '<span class="b">▲</span> concern &nbsp; <span class="n">?</span> not determinable from the repository &nbsp; '
               '<span class="n">–</span> not applicable</p>')
 
+    def note(s: dict) -> str:
+        return f'<p class="tag">{esc(s["rating_note"])}</p>' if s.get("rating_note") else ""
+
+    ev = a.get("evidence_check") or {}
+    if ev.get("paths_missing"):
+        evidence_html = (f'<div class="callout warn"><b>Evidence check:</b> {ev["paths_missing"]} of {ev.get("paths_checked", 0)} file paths cited by the '
+                         f'scouts were not found in the repository (marked ⚠ in the tables). Treat those findings with care.</div>')
+    elif ev.get("paths_checked"):
+        evidence_html = f'<p class="tag">Evidence check: all {ev["paths_checked"]} file paths cited by the scouts exist in the repository.</p>'
+    else:
+        evidence_html = ""
+
     def rated_section(sid: str, title: str, key: str) -> str:
         r = a[key]
         extra = ""
@@ -1004,7 +1118,7 @@ def render_html(a: dict, meta: dict) -> str:
                 ["Dependency", "On failure", "Handled", "Evidence"],
                 [[f"<b>{esc(d['dependency'])}</b>", rich(d["on_failure"]), icon[d["handled"]], _code(d["evidence"])]
                  for d in r["dependencies"]])
-        return (f'<h3 id="{sid}">{title} {_rating_html(r["rating"])}</h3><p>{rich(r["summary"])}</p>'
+        return (f'<h3 id="{sid}">{title} {_rating_html(r["rating"])}</h3><p>{rich(r["summary"])}</p>{note(r)}'
                 f'{extra}{findings_table(r["findings"])}')
 
     sec, iso = a["security"], a["data_isolation"]
@@ -1019,12 +1133,12 @@ def render_html(a: dict, meta: dict) -> str:
     model_html = f'<div class="callout info"><b>Isolation model:</b> {rich(iso["model"])}</div>' if iso["model"] else ""
     levels_table = findings_table(iso["levels"]).replace("<th>Aspect</th>", "<th>Layer</th>")
     security_html = (
-        f'<p>{rich(sec["summary"])}</p>{legend}'
+        f'<p>{rich(sec["summary"])}</p>{note(sec)}{legend}'
         f'<h3>OWASP Top 10 (2021)</h3>{findings_table(sec["owasp"])}'
         f'<h3>Encryption, key management and data masking</h3>{findings_table(sec["data_protection"])}'
         + (f'<h3>Other security findings</h3>{findings_table(sec["findings"])}' if sec["findings"] else "")
         + f'<h3 id="isolation">Data isolation between customers and users {_rating_html(iso["rating"])}</h3>'
-        f'{model_html}<p>{rich(iso["summary"])}</p>'
+        f'{model_html}<p>{rich(iso["summary"])}</p>{note(iso)}'
         f'<p class="tag">Layers from identity to database, caches, jobs, files and admin access.</p>'
         f'{levels_table}{violations_html}')
 
@@ -1039,13 +1153,27 @@ def render_html(a: dict, meta: dict) -> str:
 
     sys_name, sys_desc = repo["name"], ov["headline"] or ov["purpose"]
     topo = a["deployment"]["topology"]
+    by_container: dict[str, list] = {}
+    for i in arch["internals"]:
+        by_container.setdefault(i["container"], []).append(i)
+    big = sorted((c for c, items in by_container.items() if len(items) >= 2), key=lambda c: -len(by_container[c]))[:4]
+    level3 = "".join(f"<h4>{esc(c)}</h4>{drawn(dg.components_svg, arch, c)}" for c in big)
     diagrams = ((f"System context (C4 level 1)", drawn(dg.context_svg, sys_name, sys_desc, arch)),
                 ("Containers (C4 level 2)", drawn(dg.containers_svg, arch)),
+                ("Components (C4 level 3)", level3),
                 ("Integrations", drawn(dg.integrations_svg, sys_name, arch, a["resilience"]["dependencies"])))
     diagrams_html = "".join(f"<h3>{t}</h3>{svg}" for t, svg in diagrams if svg)
     if diagrams_html:
         diagrams_html += ('<p class="tag">Drawn from what the scouts found in code and configuration, so names and relations can be incomplete. '
                           'Dashed boxes are external systems, dashed lines asynchronous calls. Scroll sideways if the diagram is wider than the page.</p>')
+    try:
+        dropped = dg.build_graph(arch)["dropped"]
+    except Exception:
+        dropped = []
+    if dropped and diagrams_html:
+        shown = "; ".join(f"{esc(d['from'])} → {esc(d['to'])}" for d in dropped[:6])
+        diagrams_html += (f'<p class="tag">{len(dropped)} relation(s) name elements that are not listed as containers, people or external systems and '
+                          f'are left out of the diagrams: {shown}{"; …" if len(dropped) > 6 else ""}.</p>')
     deployment_diagram_html = (f'<h3>Deployment view</h3>{drawn(dg.deployment_svg, topo, [c["name"] for c in arch["components"]])}'
                                f'<p class="tag">Nested boxes are deployment nodes; chips are the containers hosted on a node (dashed chip: not matched to a container). '
                                f'A dashed box was seen only in the live environment.</p>' if topo else "")
@@ -1055,6 +1183,15 @@ def render_html(a: dict, meta: dict) -> str:
         dsl = ""
     c4_html = (f'<h3>C4 model</h3><p>The same elements and relations as a C4 model in Structurizr DSL, ready to open in Structurizr or to import. '
                f'{dg.dsl_download_link(dsl)}</p><details class="c4"><summary>Show the DSL</summary><pre>{esc(dsl)}</pre></details>' if dsl else "")
+    try:
+        mer = ex.mermaid_containers(sys_name, arch)
+        mer_d = ex.mermaid_deployment(topo)
+    except Exception:
+        mer = mer_d = ""
+    mermaid_html = (f'<h3>Mermaid</h3><p>The container and deployment views as Mermaid, for wikis and Markdown files that render it '
+                    f'(they are also in the Markdown export, <code>--md</code>).</p><details class="c4"><summary>Show Mermaid</summary>'
+                    f'<pre>{esc((mer + chr(10) + mer_d).strip())}</pre></details>' if (mer or mer_d) else "")
+    c4_html += mermaid_html if dsl else ""
     arch_findings_html = f'<h3>Architecture findings</h3>{findings_table(arch["findings"])}' if arch["findings"] else ""
 
     dep = a["dependencies"]
@@ -1069,7 +1206,7 @@ def render_html(a: dict, meta: dict) -> str:
                        [[f"<b>{esc(x['component'])}</b>", esc(x["version"]), esc(x["eol"]), pill(x["status"]), rich(x["evidence"])]
                         for x in dep["lifecycle"]], "No lifecycle information reported.")
     dependencies_html = (
-        f'<section id="dependencies"><h2>{SECTIONS[7][1]} {_rating_html(dep["rating"])}</h2><p>{rich(dep["summary"])}</p>'
+        f'<section id="dependencies"><h2>{SECTIONS[7][1]} {_rating_html(dep["rating"])}</h2><p>{rich(dep["summary"])}</p>{note(dep)}'
         f'<div class="callout info">End-of-life dates come from the model\'s knowledge of vendor lifecycles, not from an online lookup: '
         f'verify them before acting. Licences of transitive dependencies are often not visible in a repository and are then marked unknown.</div>'
         f'<h3>Ecosystems</h3>{eco}<h3>Supply chain and dependency hygiene</h3>{legend}{findings_table(dep["findings"])}'
@@ -1092,7 +1229,7 @@ def render_html(a: dict, meta: dict) -> str:
         caps = _table(["Name", "Kind", "Scope", "Description", "Location"],
                       [[f"<b>{esc(x['name'])}</b>", esc(x["kind"]), esc(x["scope"]), rich(x["description"]), _code(x["location"])]
                        for x in ai["capabilities"]], "No skills, tools or agents found.")
-        ai_body = (f'<p>{rich(ai["summary"])}</p>{dev_note}<p class="tag">Scope: <b>runtime</b> = part of the product, <b>dev-time</b> = '
+        ai_body = (f'<p>{rich(ai["summary"])}</p>{note(ai)}{dev_note}<p class="tag">Scope: <b>runtime</b> = part of the product, <b>dev-time</b> = '
                    f'used by coding agents working on the repository.</p>'
                    f'<h3>Models and AI services</h3>{integ}<h3>MCP servers and clients</h3>{mcp}'
                    f'<h3>Skills, tools and agents</h3>{caps}'
@@ -1114,7 +1251,7 @@ def render_html(a: dict, meta: dict) -> str:
     gaps_html = f'<div class="callout warn"><b>Biggest gaps</b><ol>{gap_items}</ol></div>' if gap_items else ""
     verdict_html = (f'<div class="callout info"><b>Do the tests deliver value?</b> {rich(ts["verdict"])}</div>' if ts["verdict"] else "")
     tests_html = (
-        f'<section id="tests"><h2>{SECTIONS[9][1]} {_rating_html(ts["rating"])}</h2><p>{rich(ts["summary"])}</p>{verdict_html}'
+        f'<section id="tests"><h2>{SECTIONS[9][1]} {_rating_html(ts["rating"])}</h2><p>{rich(ts["summary"])}</p>{note(ts)}{verdict_html}'
         f'<h3>What tests exist</h3>{suites}<h3>What is used for testing</h3>{tooling}{gaps_html}'
         f'<h3>Test quality, coverage and practice</h3>{legend}{findings_table(ts["findings"])}</section>')
 
@@ -1134,7 +1271,14 @@ def render_html(a: dict, meta: dict) -> str:
 <h1>Repo scout: {esc(repo["name"])}</h1>
 <p class="sub">{sub}</p>
 <nav class="toc">{toc}</nav>
+<div class="toolbar" id="tools" role="toolbar" aria-label="Report tools" hidden>
+<input type="search" id="q" placeholder="Search the findings…" aria-label="Search the findings">
+<span class="lbl">Show</span>
+<button type="button" data-f="all" class="on">All</button><button type="button" data-f="concern">Concerns</button><button type="button" data-f="partial">Partial</button><button type="button" data-f="unknown">Unknown</button>
+<button type="button" id="collapse">Collapse all</button><button type="button" id="expand">Expand all</button>
+</div>
 {failed_html}
+{evidence_html}
 
 <section id="overview">
 <h2>{SECTIONS[0][1]}</h2>
@@ -1213,6 +1357,7 @@ def render_html(a: dict, meta: dict) -> str:
 </footer>
 </section>
 </main>
+<script>{SCRIPT}</script>
 </body>
 </html>
 """
@@ -1233,8 +1378,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("path", help="path to the repository (Windows, macOS or Linux; ~ is expanded)")
     ap.add_argument("--out", help="HTML output file (default: repo-scout-<repo>.html in the current directory)")
     ap.add_argument("--json", dest="json_out", help="also write the briefing as JSON")
+    ap.add_argument("--md", help="also write the briefing as a Markdown document (with Mermaid diagrams)")
     ap.add_argument("--c4", help="also write the C4 model (system, people, containers, external systems, deployment) as a Structurizr DSL file")
     ap.add_argument("--model", help="model alias or id for claude -p (default: your Claude Code default)")
+    ap.add_argument("--scope", help="scout only this folder of the repository (one deployable unit of a monorepo), relative to the repository path")
     ap.add_argument("--max-turns", type=int, default=60, help="maximum agentic turns per scout (default 60)")
     ap.add_argument("--timeout", type=int, default=900, help="timeout per scout in seconds (default 900)")
     ap.add_argument("--jobs", type=int, default=6, help="scouts to run at the same time (default 6)")
@@ -1251,10 +1398,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         repo = normalize_repo_path(args.path)
         only, skip = _names(args.only), _names(args.skip)
+        _, scope_rel = resolve_scope(repo, args.scope or "")
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", repo.name)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", repo.name + ("-" + scope_rel if scope_rel else ""))
     out = Path(args.out) if args.out else Path(f"repo-scout-{slug}.html")
     info: dict = {}
     if args.from_json:
@@ -1263,7 +1411,7 @@ def main(argv: list[str] | None = None) -> int:
         parts_dir = Path(args.parts_dir) if args.parts_dir else Path(".cache") / "repo-scout" / slug
         try:
             raw, info = run_all(repo, args.model, args.max_turns, args.timeout, args.jobs, not args.no_cli, only, skip, args.reuse,
-                                parts_dir, Path(args.dump_raw) if args.dump_raw else None)
+                                parts_dir, Path(args.dump_raw) if args.dump_raw else None, args.scope or "")
         except RuntimeError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
@@ -1272,12 +1420,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(raw, indent=2, ensure_ascii=False), encoding="utf-8")
     meta = {"generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M"), "model": args.model,
-            "cli": not args.no_cli and not args.from_json, "failed": info.get("failed") or []}
+            "cli": not args.no_cli and not args.from_json, "failed": info.get("failed") or [], "scope": scope_rel}
     if args.c4:
         ov = briefing["overview"]
         Path(args.c4).write_text(dg.structurizr_dsl(briefing["repo"]["name"], ov["headline"] or ov["purpose"], briefing["architecture"],
                                                     briefing["deployment"]["topology"]), encoding="utf-8")
     out.write_text(render_html(briefing, meta), encoding="utf-8")
+    if args.md:
+        Path(args.md).write_text(ex.to_markdown(briefing, meta), encoding="utf-8")
     cost = f" (cost ${info['cost_usd']:.2f})" if info else ""
     miss = f"; NOT ASSESSED: {', '.join(info['failed'])}" if info.get("failed") else ""
     print(f"Wrote {out.resolve()}{cost}{miss}")

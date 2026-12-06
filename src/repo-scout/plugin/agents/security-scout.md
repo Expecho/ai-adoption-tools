@@ -14,6 +14,8 @@ DOCUMENTATION IS NOT EVIDENCE. READMEs, docs folders, ADRs, diagrams, CLAUDE.md 
 
 Your area: SECURITY, in three parts. (Tenant and customer data isolation is covered by another specialist: skip it.)
 
+CALIBRATION: public by design is not a finding. Health and readiness probes, login and registration, static assets, public documentation, and webhooks that verify a signature are meant to be reachable without a session: leave them out of your concerns and violations, or mention them only to say they are fine, unless they expose data, internal details or an unsigned side effect. A concern says what an attacker or another customer gains; do not list an endpoint among the problems just because it has no authentication.
+
 PART 1 - OWASP TOP 10 (2021). One line per category, always all ten, A01 to A10, with a status and what you actually searched for and found (a real search that found nothing is a good finding):
 - A01 Broken Access Control: authorization on every endpoint (default-deny or not), missing authorize attributes or policies, IDOR, CORS misconfiguration, forced browsing, privilege escalation, path traversal, unvalidated redirects.
 - A02 Cryptographic Failures: see part 3.
@@ -27,6 +29,7 @@ PART 1 - OWASP TOP 10 (2021). One line per category, always all ten, A01 to A10,
 - A10 Server-Side Request Forgery: server-side fetches of user-supplied URLs, URL allow-lists, webhook and import features, access to internal or metadata endpoints.
 
 PART 2 - OTHER SECURITY HYGIENE. Start with COMMITTED SECRETS and do it systematically, every time (an earlier run skipped this and missed a real committed connection string):
+The harness has already run this scan over every tracked file: its result is FACTS.secret_scan in your task (file, kind and number of hits, never the value). Start from it instead of repeating (b), classify every listed file as in (c), and run extra searches only for things it does not cover.
 (a) List tracked files by name with `git ls-files` and look for: `.env*`, `*.pfx`, `*.p12`, `*.pem`, `*.key`, `*.jks`, `*.keystore`, `id_rsa*`, `*.snk` (strong-name key pairs: private, but identity only), `*credential*`, `*secret*`, `*.tfvars`, `settings*.json`, `appsettings*.json`, `*.config`, `values*.y*ml`, `*.publishsettings`, `*.ps1` and `*.sh` that set credentials.
 (b) Grep the tracked files in `files_with_matches` or `count` output mode ONLY (never content mode: that would print the values) for each of these and report the result of every search, including the ones with no hit: `(Secret|AccountKey|SharedAccessKey|Password|Pwd|ApiKey|Api-Key|ClientSecret|Token)\s*[=:]\s*\S{8,}`; `-----BEGIN [A-Z ]*PRIVATE KEY-----`; `AKIA[0-9A-Z]{16}`; `gh[pousr]_[A-Za-z0-9]{20,}`; `xox[abprs]-`; `eyJ[A-Za-z0-9_-]{20,}\.eyJ`; `Endpoint=https://[^;]*;Id=[^;]*;Secret=`; `DefaultEndpointsProtocol=`; `(postgres|mysql|mongodb|redis|amqps?)://[^/\s:@]+:[^@\s]+@`; `Server=[^;]*;[^"]*Password=`; `InstrumentationKey=`.
 (c) For each file with a hit, read only enough to classify it: real credential, ingestion-only or public key (for example an Application Insights key), test dummy or placeholder, or reference to a secret store. Never reproduce the value.

@@ -63,6 +63,23 @@ def _key(name: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (name or "").lower())
 
 
+def _aliases(name: str) -> list[str]:
+    """Keys under which an element can be found: the full name and the name without a parenthetical ("app (invoice API)" -> "app")."""
+    keys = [_key(name)]
+    short = _key(re.sub(r"\([^)]*\)", " ", name or ""))
+    if short and short != keys[0]:
+        keys.append(short)
+    return [k for k in keys if k]
+
+
+def _same(a: str, b: str) -> bool:
+    """Two names for the same element: equal ignoring case, punctuation and a parenthetical."""
+    return bool(set(_aliases(a)) & set(_aliases(b)))
+
+
+CODE_EXTS = {"py", "cs", "vb", "ts", "tsx", "js", "jsx", "java", "kt", "go", "rs", "rb", "php"}
+
+
 def _resolve(name: str, index: dict[str, str]) -> str | None:
     """Find an element by name: exact (ignoring case and punctuation), then by containment of one name in the other."""
     k = _key(name)
@@ -70,6 +87,15 @@ def _resolve(name: str, index: dict[str, str]) -> str | None:
         return None
     if k in index:
         return index[k]
+    # a file name stands for the component named after it: "auth.py" -> "auth.login_required / lookup", when that is unambiguous
+    m = re.fullmatch(r"(.+)\.(\w{1,5})", (name or "").strip().replace("\\", "/").rsplit("/", 1)[-1])
+    if m and m.group(2).lower() in CODE_EXTS:
+        stem = _key(m.group(1))
+        if stem in index:
+            return index[stem]
+        cands = {v for key, v in index.items() if len(stem) >= 3 and key.startswith(stem)}
+        if len(cands) == 1:
+            return cands.pop()
     for other, ident in index.items():
         if len(k) >= 4 and len(other) >= 4 and (k in other or other in k):
             return ident
@@ -127,7 +153,8 @@ def build_graph(arch: dict) -> dict:
     def add(kind_group: str, name: str, **extra) -> str:
         ident = f"{kind_group[0]}{len(nodes)}"
         nodes.append({"id": ident, "group": kind_group, "name": name, **extra})
-        index.setdefault(_key(name), ident)
+        for k in _aliases(name):
+            index.setdefault(k, ident)
         return ident
 
     for a in arch.get("actors") or []:
@@ -146,8 +173,16 @@ def build_graph(arch: dict) -> dict:
             seen.add((a, b))
             edges.append({"from": a, "to": b, "label": label, "style": style})
 
+    # libraries and components inside containers are deliberately not nodes here: a relation to one of them is not an error
+    elsewhere = {k: "x" for c in arch.get("components") or [] if c.get("kind") == "library" for k in _aliases(c["name"])}
+    elsewhere.update({k: "x" for i in arch.get("internals") or [] for k in _aliases(i["name"])})
+    dropped: list[dict] = []
     for r in arch.get("relations") or []:
-        edge(_resolve(r["from"], index), _resolve(r["to"], index), r.get("mechanism", ""), r.get("style") or "sync")
+        a, b = _resolve(r["from"], index), _resolve(r["to"], index)
+        edge(a, b, r.get("mechanism", ""), r.get("style") or "sync")
+        unknown = [name for name, ident in ((r["from"], a), (r["to"], b)) if not ident and not _resolve(name, elsewhere)]
+        if unknown:
+            dropped.append({"from": r["from"], "to": r["to"], "unknown": unknown})
     for n in nodes:
         if n["group"] != "external":
             continue
@@ -158,7 +193,9 @@ def build_graph(arch: dict) -> dict:
                     edge(n["id"], src, n["mechanism"])
                 else:
                     edge(src, n["id"], n["mechanism"])
-    return {"nodes": nodes, "edges": edges, "index": index}
+            elif not src and not _resolve(user, elsewhere):
+                dropped.append({"from": user, "to": n["name"], "unknown": [user]})
+    return {"nodes": nodes, "edges": edges, "index": index, "dropped": dropped}
 
 
 # --------------------------------------------------------------------------------------------------
@@ -187,6 +224,8 @@ def _node_rows(n: dict, width_chars: int = 26) -> list[tuple[str, str, int]]:
     rows = [(l, "dg-title", 16) for l in _wrap(n["name"], width_chars, 2)]
     if n["group"] == "person":
         sub = "Person"
+    elif n["group"] == "component":
+        sub = "Component" + (f" · {n['kind']}" if n.get("kind") and n["kind"] != "other" else "")
     elif n["group"] == "external":
         sub = f"External system · {n['kind']}" if n.get("kind") and n["kind"] != "other" else "External system"
     else:
@@ -197,16 +236,17 @@ def _node_rows(n: dict, width_chars: int = 26) -> list[tuple[str, str, int]]:
 
 
 def layered_layout(nodes: list[dict], edges: list[dict], max_per_row: int = 5, node_w: int = 210, gap_x: int = 36,
-                   gap_y: int = 90, margin: int = 24) -> tuple[float, float]:
+                   gap_y: int = 90, margin: int = 24, layer_map: dict[str, int] | None = None) -> tuple[float, float]:
     """Assign x, y, w, h to every node and return the canvas size. Rows follow the C4 flow: people, clients, services,
     processing, data stores, external systems; the order inside a row follows the connected nodes above (barycentre)."""
+    lay = (lambda n: layer_map[n["id"]]) if layer_map else _layer
     for n in nodes:
         n["rows"] = _node_rows(n)
         n["w"] = node_w
         n["h"] = 14 + sum(lh for _, _, lh in n["rows"]) + 6
     layers: dict[int, list[dict]] = {}
     for n in nodes:
-        layers.setdefault(_layer(n), []).append(n)
+        layers.setdefault(lay(n), []).append(n)
     ids = {n["id"] for n in nodes}
     neigh: dict[str, list[str]] = {i: [] for i in ids}
     for e in edges:
@@ -220,7 +260,7 @@ def layered_layout(nodes: list[dict], edges: list[dict], max_per_row: int = 5, n
     for sweep in range(4):
         for l in (keys if sweep % 2 == 0 else reversed(keys)):
             for n in layers[l]:
-                vals = [by_id[m]["ord"] for m in neigh[n["id"]] if _layer(by_id[m]) != l]
+                vals = [by_id[m]["ord"] for m in neigh[n["id"]] if lay(by_id[m]) != l]
                 n["bary"] = sum(vals) / len(vals) if vals else n["ord"]
             layers[l].sort(key=lambda n: n["bary"])
             for k, n in enumerate(layers[l]):
@@ -340,6 +380,33 @@ def containers_svg(arch: dict) -> str:
     return _draw(nodes, edges, w, h, "C4 container diagram", "ct")
 
 
+def components_svg(arch: dict, container: str) -> str:
+    """C4 level 3: the components inside one container and the relations between them."""
+    mine = [i for i in arch.get("internals") or [] if _same(i["container"], container)]
+    if len(mine) < 2:
+        return ""
+    nodes = [{"id": f"k{n}", "group": "component", "name": i["name"], "desc": i.get("responsibility", ""), "kind": i.get("kind") or "other"}
+             for n, i in enumerate(mine)]
+    index = {k: n["id"] for n in nodes for k in _aliases(n["name"])}
+    edges, seen = [], set()
+    for r in arch.get("relations") or []:
+        a, b = _resolve(r["from"], index), _resolve(r["to"], index)
+        if a and b and a != b and (a, b) not in seen:
+            seen.add((a, b))
+            edges.append({"from": a, "to": b, "label": r.get("mechanism", ""), "style": r.get("style") or "sync"})
+    depth = {n["id"]: 0 for n in nodes}
+    for _ in range(len(nodes)):  # longest path from the entry points, bounded so that cycles terminate
+        changed = False
+        for e in edges:
+            if depth[e["from"]] < 4 and depth[e["to"]] < depth[e["from"]] + 1:
+                depth[e["to"]] = depth[e["from"]] + 1
+                changed = True
+        if not changed:
+            break
+    w, h = layered_layout(nodes, edges, max_per_row=4, layer_map=depth)
+    return _draw(nodes, edges, w, h, f"C4 component diagram of {container}", "cp")
+
+
 def context_svg(system_name: str, system_desc: str, arch: dict) -> str:
     """C4 level 1: people, the system and the external systems, all connected to the system as one box."""
     g = build_graph(arch)
@@ -423,7 +490,7 @@ def integrations_svg(system_name: str, arch: dict, dependencies: list[dict] | No
             x1, x2 = x_sys + w_sys, x_ext
             marker_end = ' marker-end="url(#ig-a)"' if fwd else ""
             marker_start = ' marker-start="url(#ig-a)"' if back else ""
-            label = " · ".join(x for x in (e.get("mechanism", ""), e.get("auth", "")) if x and x.lower() != "unknown")
+            label = " · ".join(x for x in (e.get("mechanism", ""), e.get("auth", "")) if x and not x.lower().startswith("unknown"))
             body_rows += (f'<path d="M{x1},{mid:.0f} L{x2 - 2},{mid:.0f}" class="dg-edge"{marker_end}{marker_start}/>'
                           f'<text x="{(x1 + x2) / 2:.0f}" y="{mid - 6:.0f}" text-anchor="middle" class="dg-label">{esc(_wrap(label, 44, 1)[0] if label else "")}</text>'
                           f'<rect x="{x_ext}" y="{y}" width="{w_ext}" height="{row_h - 8}" rx="8" class="dg-box dg-ext"><title>{esc(e["name"])}</title></rect>'
@@ -564,10 +631,24 @@ def structurizr_dsl(system_name: str, system_desc: str, arch: dict, topology: li
     for e, ident in exts:
         lines.append(f"        {ident} = softwareSystem {_q(e['name'])} {_q(e.get('description', ''))} \"External\"")
     lines.append(f"        {system_id} = softwareSystem {_q(system_name or 'System')} {_q(system_desc)} {{")
+    internals = arch.get("internals") or []
+    int_ids: dict[str, str] = {}
+    with_components: list[tuple[str, str]] = []
     for c, ident in comps:
         tech = c.get("technology") or KIND_LABEL.get(c.get("kind"), "")
         tags = f' "{c["kind"]}"' if c.get("kind") else ""
-        lines.append(f"            {ident} = container {_q(c['name'])} {_q(c.get('responsibility', ''))} {_q(tech)}{tags}")
+        head = f"            {ident} = container {_q(c['name'])} {_q(c.get('responsibility', ''))} {_q(tech)}{tags}"
+        mine = [i for i in internals if _same(i["container"], c["name"])]
+        if mine:
+            lines.append(head + " {")
+            for i in mine:
+                iid = _ident("cmp", i["name"], used)
+                int_ids.setdefault(_key(i["name"]), iid)
+                lines.append(f"                {iid} = component {_q(i['name'])} {_q(i.get('responsibility', ''))} {_q(i.get('kind', ''))}")
+            lines.append("            }")
+            with_components.append((ident, c["name"]))
+        else:
+            lines.append(head)
     lines.append("        }")
     node_group = {n["id"]: n["group"] for n in g["nodes"]}
     for p, ident in people:
@@ -577,6 +658,12 @@ def structurizr_dsl(system_name: str, system_desc: str, arch: dict, topology: li
         if node_group[e["from"]] == "person" and node_group[e["to"]] != "container":
             continue
         lines.append(f"        {a} -> {b} {_q(e['label'] or 'Uses')}")
+    seen_int: set[tuple[str, str]] = set()
+    for r in arch.get("relations") or []:
+        a, b = int_ids.get(_key(r["from"])), int_ids.get(_key(r["to"]))
+        if a and b and a != b and (a, b) not in seen_int:
+            seen_int.add((a, b))
+            lines.append(f"        {a} -> {b} {_q(r.get('mechanism') or 'Uses')}")
     comp_ids = {_key(c["name"]): ident for c, ident in comps}
     env_names: list[str] = []
     if topology:
@@ -616,6 +703,8 @@ def structurizr_dsl(system_name: str, system_desc: str, arch: dict, topology: li
     lines += ["    }", "", "    views {",
               f"        systemContext {system_id} \"Context\" {{ include * autolayout lr }}",
               f"        container {system_id} \"Containers\" {{ include * autolayout lr }}"]
+    for k, (cid, _) in enumerate(with_components, 1):
+        lines.append(f"        component {cid} {_q(f'Components_{k}')} {{ include * autolayout lr }}")
     for k, env in enumerate(env_names, 1):
         lines.append(f"        deployment {system_id} {_q(env)} {_q(f'deployment_{k}')} {{ include * autolayout lr }}")
     lines += ["        styles {",

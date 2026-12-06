@@ -7,6 +7,13 @@ from pathlib import Path
 import repo_scout as rs
 
 
+def without_our_script(page: str) -> str:
+    """The page minus its own single script (which holds no data from the briefing); asserts that it is the only one."""
+    scripts = re.findall(r"<script>.*?</script>", page, re.S)
+    assert len(scripts) == 1 and scripts[0].startswith("<script>(function(){"), scripts
+    return page.replace(scripts[0], "")
+
+
 class PathTests(unittest.TestCase):
     def test_existing_dir_resolves(self):
         with tempfile.TemporaryDirectory() as d:
@@ -58,7 +65,7 @@ class RenderTests(unittest.TestCase):
             "security": {"rating": 3, "findings": [{"aspect": "a", "status": "concern", "finding": "<i>bad</i>", "evidence": "f.py"}]},
         })
         out = rs.render_html(a, {"generated": "now"})
-        self.assertNotIn("<script", out)
+        self.assertNotIn("<script", without_our_script(out))
         self.assertNotIn("<img", out)
         self.assertNotIn("<i>bad", out)
         self.assertIn("<code>AGENTS.md</code>", out)
@@ -90,7 +97,7 @@ class RenderTests(unittest.TestCase):
         for text in ("OWASP Top 10 (2021)", "Encryption, key management and data masking", "<th>Layer</th>",
                      "Risks and violations", "A01 Broken Access Control"):
             self.assertIn(text, out)
-        self.assertNotIn("<script", out)
+        self.assertNotIn("<script", without_our_script(out))
         self.assertNotIn("<b>x</b>", out)
         self.assertIn('callout bad', out)  # a high-severity violation
 
@@ -291,6 +298,14 @@ class CommandTests(unittest.TestCase):
         for needle in ("TOPOLOGY", "never pipelines, workflows", "REAL names"):
             self.assertIn(needle, ops)
 
+    def test_public_by_design_is_not_a_finding(self):
+        for name in ("security-scout", "isolation-scout"):
+            text = (rs.PLUGIN_DIR / "agents" / f"{name}.md").read_text(encoding="utf-8")
+            for needle in ("CALIBRATION: public by design is not a finding", "Health and readiness probes", "what an attacker or another customer gains"):
+                self.assertIn(needle, text, name)
+            _, body = rs.load_agent(name)
+            self.assertLess(body.index("CALIBRATION"), body.index("DEEP DIVES"), name)  # stated with the checklist, before the live deep dives
+
     def test_secret_scan_and_synthesis_rules(self):
         text = (rs.PLUGIN_DIR / "agents" / "security-scout.md").read_text(encoding="utf-8")
         for needle in ("COMMITTED SECRETS", "files_with_matches", "never content mode", "Endpoint=https://",
@@ -394,6 +409,10 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(len(c["a"][0]), 220)
         self.assertEqual(c["a"][1], {"b": "y" * 10})
         self.assertEqual(c["n"], 3)
+
+    def test_the_deployment_topology_is_required_so_the_diagram_is_not_skipped(self):
+        self.assertIn("topology", rs.SCHEMA["properties"]["deployment"]["required"])
+        self.assertIn("Always give the TOPOLOGY", (rs.PLUGIN_DIR / "agents" / "ops-scout.md").read_text(encoding="utf-8"))
 
     def test_schema_requires_every_section(self):
         self.assertEqual(set(rs.SCHEMA["required"]) - set(rs.SCHEMA["properties"]), set())

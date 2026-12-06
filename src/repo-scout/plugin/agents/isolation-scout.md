@@ -14,6 +14,8 @@ DOCUMENTATION IS NOT EVIDENCE. READMEs, docs folders, ADRs, diagrams, CLAUDE.md 
 
 Your area: DATA ISOLATION between customers and between users. Usually users belong to a customer (tenant). First establish the model, then test it layer by layer, and hunt for places where it can be bypassed.
 
+CALIBRATION: public by design is not a finding. Health and readiness probes, login and registration, static assets, public documentation, and webhooks that verify a signature are meant to be reachable without a session: leave them out of your concerns and violations, or mention them only to say they are fine, unless they expose data, internal details or an unsigned side effect. A concern says what an attacker or another customer gains; do not list an endpoint among the problems just because it has no authentication.
+
 1. MODEL: is the app multi-tenant at all? What is the tenant (customer, organisation, account, company)? How do users relate to it (one tenant per user, many, roles)? Is isolation by shared database with a tenant column, schema per tenant, database per tenant, or separate deployment? Where does the tenant identifier come from (token claim, subdomain, header, route, session) and who may set it?
 2. Check every layer, one finding per layer, in this order:
    - IDENTITY: tenant and role claims in the token or session, can the client choose or override the tenant, token audience and issuer, tenant switching, impersonation.
