@@ -197,6 +197,36 @@ class RenderTests(unittest.TestCase):
 
 
 
+    def test_maintainability_section_normalised_rated_and_rendered(self):
+        measured = {"size_and_complexity": {"code_files": 40, "code_lines": 9000, "files_over_2000_lines": 12, "functions_with_complexity_over_30": 3,
+                                            "largest_files": [{"file": "src/Big.vb", "lines": 5000}],
+                                            "most_complex_functions": [{"file": "src/Big.vb", "name": "Convert<script>", "line": 10, "lines": 300, "complexity": 99, "nesting": None}]},
+                    "duplication": {"production_code": {"duplicated_share": 0.3, "duplicated_lines": 900, "top_pairs": [{"files": ["a.vb", "b.vb"], "duplicated_lines_about": 400}]},
+                                    "test_code": {"duplicated_share": 0.1}},
+                    "hygiene": {"debt_markers": {"total": 7}, "suppressed_warnings": {"total": 3}, "commented_out_code_lines": {"total": 2}},
+                    "change_hotspots": {"hotspots": [{"file": "src/Big.vb", "commits_last_12_months": 50, "lines": 5000, "distinct_authors": 2, "top_author_share": 0.9}]},
+                    "tooling": {"editorconfig": True, "eslint": False, "prettier": False, "python_linters": [], "typescript_strict": None, "sonar_config": False,
+                                "pre_commit": False, "lint_or_format_step_in_ci": False, "dotnet_analyzers": None}}
+        raw = {"maintainability": {"rating": 5, "summary": "s", "verdict": "A newcomer will trip over <b>Big.vb</b> first",
+                                   "hotspots": [{"file": "src/Big.vb", "reason": "5000 lines", "advice": "split"}, {"reason": "no file"}],
+                                   "findings": [{"aspect": f"a{i}", "status": "good", "finding": "f", "evidence": ""} for i in range(8)], "measured": measured}}
+        n = rs.normalize(raw)
+        mt = n["maintainability"]
+        self.assertEqual(len(mt["hotspots"]), 1)
+        self.assertEqual(mt["rating"], 2.5)   # eight good findings would be 5, but 12 files over 2000 lines and 30% duplication cap it
+        self.assertIn("capped at 2.5", mt["rating_note"])
+        out = rs.render_html(n, {"generated": "now"})
+        for text in ("11. Maintainability", "Measured by the harness", "Hardest to change", "Most complex functions", "Files that change most", "Could a newcomer change it safely?",
+                     "30% / 10%"):
+            self.assertIn(text, out)
+        self.assertNotIn("<script>alert", out)
+        self.assertNotIn("Convert<script>", out)
+        self.assertNotIn("<b>Big.vb</b>", out)
+        self.assertIn('id="maintainability"', out)
+        empty = rs.normalize({})
+        self.assertEqual(empty["maintainability"]["measured"], {})
+        self.assertNotIn("Measured by the harness", rs.render_html(empty, {"generated": "now"}))
+
     def test_no_ai_found(self):
         a = rs.normalize({"ai": {"present": False, "summary": "Plain CRUD app."}})
         self.assertFalse(a["ai"]["present"])
@@ -227,7 +257,7 @@ class CommandTests(unittest.TestCase):
 
     def test_every_scout_has_an_agent_file_and_the_sections_cover_the_schema(self):
         self.assertEqual(sorted(a for a, _ in rs.SCOUTS.values()), [a.stem for a in self.agents()])
-        self.assertEqual(len(rs.SCOUTS), 11)
+        self.assertEqual(len(rs.SCOUTS), 12)
         covered = {f for _, fields in rs.SCOUTS.values() for f in fields} | set(rs.SYNTH_FIELDS)
         self.assertEqual(set(rs.SCHEMA["required"]) - covered, set())
         self.assertEqual(covered - set(rs.SCHEMA["properties"]), set())
@@ -305,6 +335,22 @@ class CommandTests(unittest.TestCase):
                 self.assertIn(needle, text, name)
             _, body = rs.load_agent(name)
             self.assertLess(body.index("CALIBRATION"), body.index("DEEP DIVES"), name)  # stated with the checklist, before the live deep dives
+
+    def test_the_maintainability_scout_starts_from_measurements_and_judges_by_reading(self):
+        text = (rs.PLUGIN_DIR / "agents" / "maintainability-scout.md").read_text(encoding="utf-8")
+        for needle in ("FACTS.maintainability", "A number is a lead, not a verdict", "SIZE AND COMPLEXITY", "DUPLICATION", "CHANGE HOTSPOTS AND OWNERSHIP",
+                       "STATIC ANALYSIS AND FORMATTING DISCIPLINE", "ONBOARDING AND BUILD", "HOTSPOTS:", "DOCUMENTATION IS NOT EVIDENCE", "Live checks for MAINTAINABILITY"):
+            self.assertIn(needle, text)
+        self.assertEqual(rs.SCOUTS["maintainability"], ("maintainability-scout", ("maintainability",)))
+
+    def test_only_the_maintainability_scout_gets_the_measurements(self):
+        import scout_facts
+        facts = {"tests": {"tests": 1}, "secret_scan": {"hits": []}, "languages_by_file_count": [], "git_activity": {}, "maintainability": {"x": 1}}
+        base = scout_facts.format_facts(facts, exclude=("maintainability",))
+        maint = scout_facts.format_facts(facts, only=("languages_by_file_count", "tests", "git_activity", "maintainability"))
+        self.assertNotIn("maintainability", base)
+        self.assertIn("maintainability", maint)
+        self.assertNotIn("secret_scan", maint)
 
     def test_secret_scan_and_synthesis_rules(self):
         text = (rs.PLUGIN_DIR / "agents" / "security-scout.md").read_text(encoding="utf-8")
@@ -393,7 +439,7 @@ class CommandTests(unittest.TestCase):
         self.assertIs(merged["security"], parts["security"]["security"])
         self.assertEqual(merged["tech_stack"], [{"name": "Python"}])
         self.assertEqual(merged["risks"], [{"title": "t"}])
-        self.assertEqual(len(failed), 9)
+        self.assertEqual(len(failed), len(rs.SCOUTS) - 2)
         self.assertNotIn("security", failed)
         out = rs.render_html(rs.normalize(merged), {"generated": "now", "failed": failed})
         self.assertIn("Not assessed:", out)

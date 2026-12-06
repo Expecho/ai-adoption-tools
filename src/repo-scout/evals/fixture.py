@@ -196,14 +196,37 @@ def test_payment():
 }
 
 
+def _legacy_report() -> str:
+    """One huge, deeply nested function with debt markers, suppressed warnings and commented-out code."""
+    lines = ["# TODO: split this function into pieces", "# FIXME: totals are wrong for refunds", "# HACK: legacy mode flags are checked in a loop",
+             "# TODO: remove after the migration", "# XXX: this is ugly", "",
+             "from app.export import format_row  # noqa", "import os  # noqa", "import sys  # noqa", "import json  # noqa", "", "",
+             "def build_report(rows, mode, flag, opts):", "    result = []  # type: ignore", "    extra = []  # type: ignore", "    names = {}  # type: ignore",
+             "    # if mode == 'old':", "    #     return old_total(rows);", "    # for row in rows:", "    #     print(row);"]
+    for i in range(30):
+        lines += [f"    if mode == 'm{i}' and flag:", "        for row in rows:", f"            if row['kind'] == 'k{i}' or opts.get('x{i}'):",
+                  "                while row['n'] > 0:", "                    row['n'] -= 1", f"                    result.append((row['id'], {i}))"]
+    lines += ["    return result", ""]
+    return "\n".join(lines)
+
+
+def _legacy_export() -> str:
+    """The same fourteen lines as in the report: copy and paste."""
+    block = [f"    total_{i} = sum(row['amount_{i}'] for row in rows if row['paid_{i}'])" for i in range(7)]
+    block += [f"    average_{i} = total_{i} / max(1, len(rows)) if total_{i} else 0" for i in range(7)]
+    return "def format_row(rows):\n" + "\n".join(block) + "\n    return [" + ", ".join(f"total_{i}" for i in range(7)) + "]\n"
+
+
 def build(dest: Path) -> list[str]:
     """Write the fixture into `dest` and return the file names."""
     dest.mkdir(parents=True, exist_ok=True)
-    for name, text in FILES.items():
+    dup_block = _legacy_export().split("\n", 1)[1].rsplit("    return", 1)[0]
+    extra = {"app/legacy_report.py": _legacy_report().replace("    return result", dup_block + "    return result"), "app/export.py": _legacy_export()}
+    for name, text in {**FILES, **extra}.items():
         p = dest / name
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text.replace("{{CONNECTION_STRING}}", CONNECTION_STRING), encoding="utf-8")
-    return sorted(FILES)
+    return sorted(set(FILES) | set(extra))
 
 
 def init_git(dest: Path) -> None:

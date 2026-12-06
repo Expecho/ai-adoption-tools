@@ -58,6 +58,9 @@ def _measure(briefing: dict, exp: dict) -> tuple[bool, str]:
         ev = briefing.get("evidence_check") or {}
         missing = ev.get("paths_missing", 0)
         return missing <= exp["max_missing"], f"{missing} of {ev.get('paths_checked', 0)} cited paths not found"
+    if kind == "min_value":
+        value = resolve(briefing, exp["path"])
+        return isinstance(value, (int, float)) and value >= exp["min"], f"{exp['path'].rsplit('.', 1)[-1]} = {value}"
     if kind == "rating_max":
         value = resolve(briefing, exp["path"])
         return value is not None and value <= exp["max"], f"{exp['path']} = {value}"

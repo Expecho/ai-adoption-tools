@@ -13,6 +13,8 @@ import re
 import subprocess
 from pathlib import Path
 
+import scout_maintainability
+
 SKIP_DIRS = {".git", "node_modules", "bin", "obj", "dist", "build", "__pycache__", ".venv", "venv", ".idea", ".vs", "packages", "coverage", "test-results"}
 MAX_TEXT_BYTES = 400_000
 MAX_FILES_READ = 4000
@@ -320,14 +322,19 @@ def gather(scope: Path) -> dict:
         "delivery_and_docs": delivery(files, scope, texts),
         "ai_markers": ai_markers(files, texts),
         "git_activity": git_stats(scope),
+        "maintainability": scout_maintainability.gather(scope, files, texts),
     }
 
 
-def format_facts(facts: dict, limit: int = 9000) -> str:
-    text = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+def format_facts(facts: dict, limit: int = 9000, exclude: tuple = (), only: tuple | None = None) -> str:
+    """The facts as compact JSON for a prompt. `exclude` and `only` choose the sections: every scout needs the same base facts,
+    only the maintainability scout needs the maintainability measurements."""
+    data = {k: v for k, v in facts.items() if k not in exclude and (only is None or k in only)}
+    text = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
     if len(text) <= limit:
         return text
-    slim = dict(facts)
-    slim["delivery_and_docs"] = {k: (v[:4] if isinstance(v, list) else v) for k, v in facts["delivery_and_docs"].items()}
-    slim["secret_scan"] = {**facts["secret_scan"], "hits": facts["secret_scan"]["hits"][:25]}
-    return json.dumps(slim, ensure_ascii=False, separators=(",", ":"))[:limit]
+    if "delivery_and_docs" in data:
+        data["delivery_and_docs"] = {k: (v[:4] if isinstance(v, list) else v) for k, v in data["delivery_and_docs"].items()}
+    if "secret_scan" in data:
+        data["secret_scan"] = {**data["secret_scan"], "hits": data["secret_scan"]["hits"][:25]}
+    return json.dumps(data, ensure_ascii=False, separators=(",", ":"))[:limit]

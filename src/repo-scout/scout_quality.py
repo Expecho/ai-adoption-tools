@@ -274,6 +274,27 @@ def apply_ratings(n: dict) -> dict:
         caps.append((3.0, "a high-severity test gap"))
     _apply(ts, [f["status"] for f in ts["findings"]], caps)
 
+    mt = n["maintainability"]
+    m = mt.get("measured") or {}
+    sz = m.get("size_and_complexity") or {}
+    pdup = (m.get("duplication") or {}).get("production_code") or {}
+    caps = []
+    share = pdup.get("duplicated_share") or 0
+    if share >= 0.20:
+        caps.append((2.5, f"{share:.0%} duplicated production code"))
+    elif share >= 0.12:
+        caps.append((3.0, f"{share:.0%} duplicated production code"))
+    big, hard = sz.get("files_over_2000_lines") or 0, sz.get("functions_with_complexity_over_30") or 0
+    if big >= 10:
+        caps.append((2.5, f"{big} production files over 2000 lines"))
+    elif big >= 3:
+        caps.append((3.0, f"{big} production files over 2000 lines"))
+    if hard >= 50:
+        caps.append((2.5, f"{hard} functions with complexity over 30"))
+    elif hard >= 10:
+        caps.append((3.0, f"{hard} functions with complexity over 30"))
+    _apply(mt, [f["status"] for f in mt["findings"]], caps)
+
     ai = n["ai"]
     if ai["present"]:
         _apply(ai, [f["status"] for f in ai["findings"]], [])

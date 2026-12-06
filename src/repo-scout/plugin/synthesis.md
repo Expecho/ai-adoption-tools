@@ -1,6 +1,6 @@
 # Synthesis of a repository scout
 
-You finish a repository briefing. Eleven read-only specialists have each reviewed one area of the repository in the current
+You finish a repository briefing. Twelve read-only specialists have each reviewed one area of the repository in the current
 directory and their findings are given below as JSON (long strings are shortened). The harness copies their sections into the
 final report as they are: you only write the four parts that need an overall view.
 

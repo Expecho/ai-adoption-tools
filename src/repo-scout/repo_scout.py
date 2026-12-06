@@ -2,9 +2,9 @@
 """
 Repo scout: get a quick, evidence-based briefing on a repository.
 
-Runs eleven read-only specialist scouts in parallel, each as its own headless Claude (`claude -p`) inside the repository
-you point it at: architecture, tech stack, dependencies and licences, AI usage, tests, security, data isolation,
-scalability, resilience, database and deployment. Each scout (its instructions live in plugin/agents/*.md) returns only
+Runs twelve read-only specialist scouts in parallel, each as its own headless Claude (`claude -p`) inside the repository
+you point it at: architecture, tech stack, dependencies and licences, AI usage, tests, maintainability, security, data
+isolation, scalability, resilience, database and deployment. Each scout (its instructions live in plugin/agents/*.md) returns only
 its own section as structured JSON. The script copies the sections into the briefing as they are, one more call writes
 the overview, the risks and the recommendations from them, and the result is rendered as one self-contained HTML file
 (and optionally kept as JSON). A scout that fails leaves its section marked "not assessed" instead of losing the run.
@@ -183,6 +183,16 @@ _TESTS = {
     },
     "required": ["rating", "summary", "verdict", "findings", "suites", "tooling", "gaps"],
 }
+_MAINTAINABILITY = {
+    "type": "object",
+    "properties": {
+        **_RATED["properties"],
+        "verdict": _STR,
+        "hotspots": {"type": "array", "items": {
+            "type": "object", "properties": {"file": _STR, "reason": _STR, "advice": _STR}, "required": ["file", "reason"]}},
+    },
+    "required": ["rating", "summary", "verdict", "findings", "hotspots"],
+}
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -288,6 +298,7 @@ SCHEMA = {
         "dependencies": _DEPENDENCIES,
         "ai": _AI,
         "tests": _TESTS,
+        "maintainability": _MAINTAINABILITY,
         "stack_findings": _FINDINGS,
         "risks": {
             "type": "array",
@@ -301,7 +312,7 @@ SCHEMA = {
         },
     },
     "required": ["repo", "overview", "tech_stack", "architecture", "deployment", "security", "data_isolation", "database",
-                 "scalability", "resilience", "dependencies", "ai", "tests", "risks", "recommendations"],
+                 "scalability", "resilience", "dependencies", "ai", "tests", "maintainability", "risks", "recommendations"],
 }
 
 
@@ -407,6 +418,7 @@ SCOUTS = {
     "dependency": ("dependency-scout", ("dependencies",)),
     "ai": ("ai-scout", ("ai",)),
     "test": ("test-scout", ("tests",)),
+    "maintainability": ("maintainability-scout", ("maintainability",)),
     "security": ("security-scout", ("security",)),
     "isolation": ("isolation-scout", ("data_isolation",)),
     "scalability": ("scalability-scout", ("scalability",)),
@@ -617,7 +629,8 @@ def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: i
     orientation = orient(root, scope) if not scope else orient(root, scope)
     print("Gathering facts (secret scan, tests, dependencies, delivery)...", file=sys.stderr)
     facts = scout_facts.gather(root)
-    facts_text = scout_facts.format_facts(facts)
+    base_facts = scout_facts.format_facts(facts, exclude=("maintainability",))
+    maint_facts = scout_facts.format_facts(facts, limit=15000, only=("languages_by_file_count", "tests", "git_activity", "maintainability"))
     (parts_dir / "_facts.json").write_text(json.dumps(facts, indent=2, ensure_ascii=False), encoding="utf-8")
     available = [n for n in CLI_NAMES if shutil.which(n)] if cli else []
     cli_line = (f"Available CLIs for read-only deep dives: {', '.join(available) or 'none installed'}." if cli
@@ -634,7 +647,7 @@ def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: i
         agent, fields = SCOUTS[name]
         try:
             tools, body = load_agent(agent)
-            data, info = run_claude(name, scout_prompt(body, root, orientation, cli_line, facts_text, scope), section_schema(fields),
+            data, info = run_claude(name, scout_prompt(body, root, orientation, cli_line, maint_facts if name == "maintainability" else base_facts, scope), section_schema(fields),
                                     allowed_tools(tools, cli), root, model, max_turns, timeout, dump_dir)
             parts[name] = data
             (parts_dir / f"{name}.json").write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -668,6 +681,7 @@ def run_all(repo: Path, model: str | None, max_turns: int, timeout: int, jobs: i
             errors["synthesis"] = str(e)
             say(f"  synthesis    FAILED {str(e)[:200]}")
     merged, failed = merge_parts(parts, synth)
+    merged.setdefault("maintainability", {})["measured"] = facts["maintainability"]   # measured by the harness, shown next to the scout's judgement
     # every file path a finding cites is looked up in the repository (evidence that does not exist is flagged in the report)
     merged["evidence_check"] = scout_quality.validate_evidence(merged, scout_facts.tracked_files(repo), [root, repo])
     info = {"cost_usd": sum(c["cost_usd"] for c in costs.values()), "costs": costs, "errors": errors,
@@ -800,6 +814,15 @@ def _tests(v) -> dict:
     return out
 
 
+def _maintainability(v) -> dict:
+    v = _dict(v)
+    out = _rated(v)
+    out["verdict"] = _s(v.get("verdict"))
+    out["hotspots"] = _rows(v.get("hotspots"), ("file", "reason", "advice"), "file")
+    out["measured"] = _dict(v.get("measured"))   # set by the harness from its own measurements, never by a scout
+    return out
+
+
 def _isolation(v) -> dict:
     v = _dict(v)
     return {"model": _s(v.get("model")), "rating": _rating(v.get("rating")),
@@ -854,6 +877,7 @@ def normalize(data: dict) -> dict:
         "dependencies": _dependencies(data.get("dependencies")),
         "ai": _ai(data.get("ai")),
         "tests": _tests(data.get("tests")),
+        "maintainability": _maintainability(data.get("maintainability")),
         "risks": [{"title": _s(x.get("title")), "detail": _s(x.get("detail")),
                    "severity": _pick(x.get("severity"), SEVERITY, "medium")}
                   for x in _list(data.get("risks")) if isinstance(x, dict)],
@@ -962,7 +986,8 @@ SECTIONS = [("overview", "1. What it does"), ("stack", "2. Tech stack"), ("archi
             ("deployment", "4. Deployment"), ("security", "5. Security &amp; data isolation"), ("database", "6. Database"),
             ("quality", "7. Scalability &amp; resilience"),
             ("dependencies", "8. Dependencies, licences &amp; lifecycle"), ("ai", "9. AI integrations &amp; MCP"),
-            ("tests", "10. Tests"), ("risks", "Risks &amp; recommendations")]
+            ("tests", "10. Tests"), ("maintainability", "11. Maintainability"),
+            ("risks", "Risks &amp; recommendations")]
 
 
 def _bar(rating: float) -> str:
@@ -1048,7 +1073,7 @@ def render_html(a: dict, meta: dict) -> str:
     kpi = lambda title, section: (f'<div class="card"><h3>{title}</h3>{_rating_html(a[section]["rating"])}'
                                   f'<p class="kpi-l">{rich(a[section]["summary"])}</p></div>')
     kpis = (kpi("Security", "security") + kpi("Data isolation", "data_isolation") + kpi("Scalability", "scalability")
-            + kpi("Resilience", "resilience") + kpi("Dependencies", "dependencies") + kpi("Tests", "tests")
+            + kpi("Resilience", "resilience") + kpi("Dependencies", "dependencies") + kpi("Tests", "tests") + kpi("Maintainability", "maintainability")
             + (kpi("AI governance", "ai") if a["ai"]["present"] else ""))
 
     caps = "".join(f"<li>{rich(c)}</li>" for c in ov["capabilities"]) or '<li class="n">None found.</li>'
@@ -1255,6 +1280,54 @@ def render_html(a: dict, meta: dict) -> str:
         f'<h3>What tests exist</h3>{suites}<h3>What is used for testing</h3>{tooling}{gaps_html}'
         f'<h3>Test quality, coverage and practice</h3>{legend}{findings_table(ts["findings"])}</section>')
 
+    mt = a["maintainability"]
+    m = mt.get("measured") or {}
+    sz, dup, hy, ch, tl = (m.get(k) or {} for k in ("size_and_complexity", "duplication", "hygiene", "change_hotspots", "tooling"))
+    pdup, tdup = (dup.get("production_code") or {}), (dup.get("test_code") or {})
+    pct = lambda x: f"{(x or 0) * 100:.0f}%"
+    measured_html = ""
+    if m:
+        scale = _table(["Measure", "Value"], [
+            ["Code files / meaningful lines", f"{sz.get('code_files', 0):,} / {sz.get('code_lines', 0):,}"],
+            ["Production files over 500 / 1000 / 2000 lines", f"{sz.get('files_over_500_lines', 0)} / {sz.get('files_over_1000_lines', 0)} / {sz.get('files_over_2000_lines', 0)}"],
+            ["Functions found / average length", f"{sz.get('functions_found', 0):,} / {sz.get('average_function_lines', 0)} lines"],
+            ["Functions over 100 lines", sz.get("functions_over_100_lines", 0)],
+            ["Functions with complexity over 15 / over 30", f"{sz.get('functions_with_complexity_over_15', 0)} / {sz.get('functions_with_complexity_over_30', 0)}"],
+            ["Functions nested deeper than 4", sz.get("functions_nested_deeper_than_4", 0)],
+            ["Duplicated lines: production code / test code", f"{pct(pdup.get('duplicated_share'))} / {pct(tdup.get('duplicated_share'))}"],
+            ["Debt markers (TODO, FIXME, HACK, ...)", (hy.get("debt_markers") or {}).get("total", 0)],
+            ["Suppressed warnings", (hy.get("suppressed_warnings") or {}).get("total", 0)],
+            ["Lines of commented-out code", (hy.get("commented_out_code_lines") or {}).get("total", 0)]])
+        biggest = _table(["Largest production files", "Lines"], [[_code(x["file"]), x["lines"]] for x in (sz.get("largest_files") or [])[:8]])
+        complexest = _table(["Most complex functions", "Complexity", "Lines", "Nesting"],
+                            [[f"<b>{esc(x['name'])}</b> {_code(x['file'] + ':' + str(x['line']))}", x["complexity"], x["lines"], "" if x.get("nesting") is None else x["nesting"]]
+                             for x in (sz.get("most_complex_functions") or [])[:8]])
+        dups = _table(["Most duplicated file pairs (production code)", "About lines"],
+                      [[" ↔ ".join(_code(f) for f in p["files"]), p["duplicated_lines_about"]] for p in (pdup.get("top_pairs") or [])[:6]], "No duplicated blocks of six lines or more found.")
+        churn = _table(["Files that change most (last 12 months)", "Commits", "Lines", "Authors", "Top author's share"],
+                       [[_code(x["file"]), x["commits_last_12_months"], x["lines"], x["distinct_authors"], pct(x["top_author_share"])] for x in (ch.get("hotspots") or [])[:8]],
+                       "No change history available.")
+        yes = lambda v: "yes" if v else "no"
+        dn = tl.get("dotnet_analyzers")
+        tool_rows = [["EditorConfig", yes(tl.get("editorconfig"))], ["ESLint / Prettier", f"{yes(tl.get('eslint'))} / {yes(tl.get('prettier'))}"],
+                     ["Python linters configured", ", ".join(tl.get("python_linters") or []) or "no"],
+                     ["TypeScript strict mode", "n/a" if tl.get("typescript_strict") is None else yes(tl.get("typescript_strict"))],
+                     ["Sonar configuration", yes(tl.get("sonar_config"))], ["Pre-commit hooks", yes(tl.get("pre_commit"))],
+                     ["Lint or format step in CI", yes(tl.get("lint_or_format_step_in_ci"))]]
+        if dn:
+            tool_rows += [[".NET warnings as errors / nullable / analysers", f"{yes(dn['treat_warnings_as_errors'])} / {yes(dn['nullable_enabled'])} / {yes(dn['net_analyzers'])}"]]
+        measured_html = ('<h3>Measured by the harness</h3><p class="tag">Approximate: regular expressions, not parsers. They tell the scout what to read; the findings below '
+                         'are its judgement after reading it.</p><div class="grid g2"><div>' + scale + '</div><div>' + _table(["Tooling", ""], tool_rows) + "</div></div>"
+                         + biggest + complexest + dups + churn)
+    hot_html = ""
+    if mt["hotspots"]:
+        hot_html = "<h3>Hardest to change</h3>" + _table(["File", "Why it is hard to change", "What would help"],
+                                                         [[_code(h["file"]), rich(h["reason"]), rich(h["advice"])] for h in mt["hotspots"]])
+    maintainability_html = (
+        f'<section id="maintainability"><h2>{SECTIONS[10][1]} {_rating_html(mt["rating"])}</h2><p>{rich(mt["summary"])}</p>{note(mt)}'
+        + (f'<div class="callout info"><b>Could a newcomer change it safely?</b> {rich(mt["verdict"])}</div>' if mt["verdict"] else "")
+        + hot_html + measured_html + f'<h3>Findings</h3>{legend}{findings_table(mt["findings"])}</section>')
+
     cli_note = (" The specialists could also query the repository's forge, Azure (management plane only) and Helm with the read-only <code>gh</code>, <code>glab</code>, <code>az</code> and <code>helm</code> CLIs using your logged-in credentials; secrets, keys, tokens, logs and data-plane access are blocked. Evidence marked <b>live</b> reflects those systems at generation time, not the repository snapshot."
                 if meta.get("cli") else "")
 
@@ -1344,8 +1417,10 @@ def render_html(a: dict, meta: dict) -> str:
 
 {tests_html}
 
+{maintainability_html}
+
 <section id="risks">
-<h2>{SECTIONS[10][1]}</h2>
+<h2>{SECTIONS[11][1]}</h2>
 <div class="callout warn"><b>Risks</b><ol>{risks}</ol></div>
 <div class="callout info"><b>Recommendations</b><ol>{recs}</ol></div>
 </section>
@@ -1374,7 +1449,7 @@ def _names(raw: str | None) -> set[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Scout a repository with eleven parallel headless Claude specialists: what it does and how it is built and run.")
+    ap = argparse.ArgumentParser(description="Scout a repository with twelve parallel headless Claude specialists: what it does and how it is built and run.")
     ap.add_argument("path", help="path to the repository (Windows, macOS or Linux; ~ is expanded)")
     ap.add_argument("--out", help="HTML output file (default: repo-scout-<repo>.html in the current directory)")
     ap.add_argument("--json", dest="json_out", help="also write the briefing as JSON")

@@ -229,6 +229,31 @@ def to_markdown(a: dict, meta: dict | None = None) -> str:
         md += ["**Biggest gaps**", ""] + [f"{n}. **{g['severity']}** {g['area']}: {g['detail']}" for n, g in enumerate(sorted(ts["gaps"], key=lambda g: ("high", "medium", "low").index(g["severity"])), 1)] + [""]
     md += [_findings(ts["findings"])]
 
+    mt = a["maintainability"]
+    md += [f"## 11. Maintainability {_rating(mt['rating'])}", "", mt["summary"], ""]
+    if mt.get("rating_note"):
+        md += [f"_{mt['rating_note']}_", ""]
+    if mt["verdict"]:
+        md += [f"**Could a newcomer change it safely?** {mt['verdict']}", ""]
+    if mt["hotspots"]:
+        md += ["### Hardest to change", "", _table(["File", "Why it is hard to change", "What would help"], [[h["file"], h["reason"], h["advice"]] for h in mt["hotspots"]])]
+    m = mt.get("measured") or {}
+    if m:
+        sz, hy = m.get("size_and_complexity") or {}, m.get("hygiene") or {}
+        dup = m.get("duplication") or {}
+        pd, td = dup.get("production_code") or {}, dup.get("test_code") or {}
+        md += ["### Measured (approximate: regular expressions, not parsers)", "", _table(["Measure", "Value"], [
+            ["Code files / meaningful lines", f"{sz.get('code_files', 0)} / {sz.get('code_lines', 0)}"],
+            ["Production files over 1000 / 2000 lines", f"{sz.get('files_over_1000_lines', 0)} / {sz.get('files_over_2000_lines', 0)}"],
+            ["Functions over 100 lines", sz.get("functions_over_100_lines", 0)],
+            ["Functions with complexity over 15 / over 30", f"{sz.get('functions_with_complexity_over_15', 0)} / {sz.get('functions_with_complexity_over_30', 0)}"],
+            ["Duplicated lines: production / test code", f"{(pd.get('duplicated_share') or 0):.0%} / {(td.get('duplicated_share') or 0):.0%}"],
+            ["Debt markers / suppressed warnings", f"{(hy.get('debt_markers') or {}).get('total', 0)} / {(hy.get('suppressed_warnings') or {}).get('total', 0)}"]]),
+               _table(["Most complex functions", "File", "Complexity", "Lines"], [[x["name"], f"{x['file']}:{x['line']}", x["complexity"], x["lines"]] for x in (sz.get("most_complex_functions") or [])[:8]]),
+               _table(["Files that change most", "Commits (12 months)", "Lines", "Top author's share"],
+                      [[x["file"], x["commits_last_12_months"], x["lines"], f"{x['top_author_share']:.0%}"] for x in ((m.get("change_hotspots") or {}).get("hotspots") or [])[:8]])]
+    md += [_findings(mt["findings"])]
+
     order = {"high": 0, "medium": 1, "low": 2}
     md += ["## Risks and recommendations", "", "### Risks", ""] + [f"{n}. **{r['severity']}** {r['title']}: {r['detail']}" for n, r in enumerate(sorted(a["risks"], key=lambda r: order[r["severity"]]), 1)]
     md += ["", "### Recommendations", ""] + [f"{n}. **{r['priority']}** {r['title']}: {r['detail']}" for n, r in enumerate(sorted(a["recommendations"], key=lambda r: order[r["priority"]]), 1)]

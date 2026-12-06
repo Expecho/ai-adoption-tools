@@ -54,6 +54,14 @@ class MarkdownTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(md.count("```"), 4)
 
+    def test_maintainability_in_the_markdown(self):
+        n = rs.normalize({"maintainability": {"rating": 3, "summary": "s", "verdict": "v", "hotspots": [{"file": "a.cs", "reason": "big | ugly", "advice": "split"}],
+                                              "findings": [], "measured": {"size_and_complexity": {"code_files": 2, "most_complex_functions": [{"file": "a.cs", "name": "M", "line": 1, "lines": 9, "complexity": 20}]},
+                                                                           "duplication": {"production_code": {"duplicated_share": 0.05}}, "hygiene": {}, "change_hotspots": {}}}})
+        md = ex.to_markdown(n, {"generated": "now"})
+        for text in ("## 11. Maintainability 3/5", "### Hardest to change", "big \\| ugly", "### Measured (approximate", "| M | a.cs:1 | 20 | 9 |"):
+            self.assertIn(text, md)
+
     def test_empty_briefing_still_renders(self):
         md = ex.to_markdown(rs.normalize({}))
         self.assertIn("# Repo scout: repository", md)

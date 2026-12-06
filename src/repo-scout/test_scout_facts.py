@@ -91,6 +91,15 @@ class FactsTests(unittest.TestCase):
         self.assertEqual(facts["git_activity"], {"git": False})
         self.assertEqual(facts["tests"]["tests"], 1)
 
+    def test_maintainability_is_a_section_and_can_be_left_out_or_selected(self):
+        facts = sf.gather(self.repo)
+        self.assertIn("maintainability", facts)
+        base = json.loads(sf.format_facts(facts, exclude=("maintainability",)))
+        self.assertNotIn("maintainability", base)
+        self.assertIn("secret_scan", base)
+        only = json.loads(sf.format_facts(facts, limit=20000, only=("maintainability", "tests")))
+        self.assertEqual(set(only), {"maintainability", "tests"})
+
     def test_format_stays_within_the_limit(self):
         big = sf.gather(self.repo)
         big["secret_scan"]["hits"] = big["secret_scan"]["hits"] * 40

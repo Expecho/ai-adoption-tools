@@ -59,7 +59,7 @@ class ExpectationTests(unittest.TestCase):
                 for p in e["sections"]:
                     self.assertIn(p.split(".")[0], rs.SCHEMA["properties"], e["id"])
             else:
-                self.assertIn(e["kind"], ("graph", "min_count", "evidence", "rating_max"), e["id"])
+                self.assertIn(e["kind"], ("graph", "min_count", "evidence", "rating_max", "min_value"), e["id"])
         self.assertEqual({e["scout"] for e in expected.EXPECTATIONS} - {"all"}, set(rs.SCOUTS))  # every scout is evaluated
         self.assertGreaterEqual(sum(1 for e in expected.EXPECTATIONS if e["scout"] == "all"), 5)
 
