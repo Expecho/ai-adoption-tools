@@ -1,0 +1,5 @@
+{
+  "name": "repo-scout",
+  "version": "0.1.0",
+  "description": "Scout a repository: what it does, tech stack, architecture, deployment, security, database, scalability and resilience."
+}

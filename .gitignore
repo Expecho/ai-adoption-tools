@@ -18,3 +18,11 @@ ai-stories.json
 # Harness assessment reports (describe private repositories)
 harness-assessment-*.html
 harness-assessment-*.json
+
+# Repo scout reports (describe private repositories)
+repo-scout-*.html
+repo-scout-*.json
+
+# Raw claude output kept for debugging repo scout runs (contains repository content)
+raw-*
+repo-scout-*.dsl
