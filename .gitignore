@@ -26,3 +26,4 @@ repo-scout-*.json
 # Raw claude output kept for debugging repo scout runs (contains repository content)
 raw-*
 repo-scout-*.dsl
+repo-scout-*.md
