@@ -27,3 +27,4 @@ repo-scout-*.json
 raw-*
 repo-scout-*.dsl
 repo-scout-*.md
+repo-scout-*/
