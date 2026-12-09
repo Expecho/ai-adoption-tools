@@ -2,6 +2,33 @@
 
 Small tools for measuring how much AI coding assistance is used in a software organisation.
 
+Licensed under the [MIT License](LICENSE).
+
+## Install as a Claude Code skill
+
+The repo scout and the harness assessment can be used as Claude Code skills (`/repo-scout`, `/harness-assessment`). Both need Python 3.10+ and the `claude` CLI on the PATH.
+
+**As a plugin (no clone needed).** The repository is a Claude Code plugin marketplace:
+
+```
+/plugin marketplace add Expecho/ai-adoption-tools
+/plugin install ai-adoption-tools@ai-adoption-tools
+```
+
+The skills are then called `/ai-adoption-tools:repo-scout` and `/ai-adoption-tools:harness-assessment`; `/plugin update` picks up new versions.
+
+**From a clone.** Run the installer:
+
+```
+git clone https://github.com/Expecho/ai-adoption-tools
+cd ai-adoption-tools
+python src/install_skill.py --list                          # the tools that can be installed
+python src/install_skill.py repo-scout                      # personal skill: ~/.claude/skills/repo-scout, all your projects
+python src/install_skill.py harness-assessment --project .  # project skill: ./.claude/skills/harness-assessment
+```
+
+The installer copies the tool folder (the program and its `plugin/` instructions) next to `SKILL.md` and leaves out tests, evaluations and caches. Run it again to update: the installed copy is replaced. Both skills can only be started by you (`/repo-scout <path>`, `/harness-assessment <path>`), because a run costs money. See the sections below for what each tool does.
+
 ## Contents
 
 ```

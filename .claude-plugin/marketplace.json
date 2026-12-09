@@ -1,0 +1,14 @@
+{
+  "name": "ai-adoption-tools",
+  "owner": { "name": "Peter Bons" },
+  "metadata": { "description": "Tools to measure and assess AI adoption in software organisations" },
+  "plugins": [
+    {
+      "name": "ai-adoption-tools",
+      "source": "./",
+      "description": "Repo scout (brief yourself on a repository or workspace) and harness assessment (how ready is a repository for AI coding agents)",
+      "version": "0.1.0",
+      "category": "development"
+    }
+  ]
+}

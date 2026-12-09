@@ -1,0 +1,15 @@
+{
+  "name": "ai-adoption-tools",
+  "version": "0.1.0",
+  "description": "Repo scout and harness assessment: read-only, headless-Claude tools that brief you on a repository and score how well it is set up for AI coding agents.",
+  "author": {
+    "name": "Peter Bons"
+  },
+  "repository": "https://github.com/Expecho/ai-adoption-tools",
+  "skills": [
+    "./src/repo-scout",
+    "./src/harness-assessment"
+  ],
+  "license": "MIT",
+  "icon": "./.claude-plugin/icon.png"
+}
