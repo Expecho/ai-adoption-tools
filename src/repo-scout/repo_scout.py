@@ -39,6 +39,7 @@ import scout_export as ex
 import scout_issues as si
 import scout_facts
 import scout_quality
+import scout_verify
 
 HERE = Path(__file__).resolve().parent
 PLUGIN_DIR = HERE / "plugin"
@@ -1048,6 +1049,24 @@ def _isolation(v) -> dict:
                            for x in _list(v.get("violations")) if isinstance(x, dict) and (_s(x.get("title")) or _s(x.get("detail")))]}
 
 
+def _verification(v) -> dict:
+    """The outcome of a --verification-run: counts, and every claim that was corrected, refuted or could not be verified. Empty without a run."""
+    v = _dict(v)
+    if not v:
+        return {}
+
+    def snap(x) -> dict:
+        return {k: _s(val) for k, val in _dict(x).items()}
+
+    out = {k: int(v.get(k) or 0) for k in ("claims", "checked", "confirmed", "corrected", "refuted", "unverifiable", "not_checked", "batches_failed", "left_out")}
+    out["cost_usd"] = float(v.get("cost_usd") or 0.0)
+    out["model"] = _s(v.get("model"))
+    out["changes"] = [{**{f: _s(x.get(f)) for f in ("id", "where", "label", "reason")}, "verdict": _pick(x.get("verdict"), scout_verify.VERDICTS, "unverifiable"),
+                       "before": snap(x.get("before")), "after": snap(x.get("after"))}
+                      for x in _list(v.get("changes")) if isinstance(x, dict)]
+    return out
+
+
 def normalize(data: dict) -> dict:
     """Coerce the briefing into the shape the renderer expects."""
     r, o, a, d, db = (_dict(data.get(k)) for k in ("repo", "overview", "architecture", "deployment", "database"))
@@ -1104,6 +1123,7 @@ def normalize(data: dict) -> dict:
                             for x in _list(data.get("recommendations")) if isinstance(x, dict)],
     }
     result["evidence_check"] = {k: int(v) for k, v in _dict(data.get("evidence_check")).items() if isinstance(v, (int, float))}
+    result["verification"] = _verification(data.get("verification"))
     return scout_quality.apply_ratings(result)
 
 
@@ -1208,7 +1228,8 @@ SECTIONS = [("overview", "1. What it does"), ("stack", "2. Tech stack"), ("archi
             ("dependencies", "8. Dependencies, licences &amp; lifecycle"), ("ai", "9. AI integrations &amp; MCP"),
             ("tests", "10. Tests"), ("maintainability", "11. Maintainability"),
             ("observability", "12. Logging, observability &amp; audit"),
-            ("separation", "13. Data separation per endpoint"), ("risks", "Risks &amp; recommendations")]
+            ("separation", "13. Data separation per endpoint"), ("risks", "Risks &amp; recommendations"),
+            ("verification", "Verification")]
 
 
 def _bar(rating: float) -> str:
@@ -1284,6 +1305,36 @@ def findings_table(findings: list[dict]) -> str:
             f'<tbody>{rows}</tbody></table></div>')
 
 
+def verification_section(vf: dict, title: str) -> str:
+    """The Verification section: what the second, independent pass confirmed, corrected, removed or could not verify."""
+    word = {"corrected": "corrected", "refuted": "removed", "unverifiable": "could not be verified"}
+    pill = {"refuted": "high", "corrected": "medium", "unverifiable": "low"}
+
+    def row(c: dict) -> list[str]:
+        b, n = c["before"], c["after"]
+        now = "<i>removed</i>" if not n else esc(n.get("statement", ""))
+        bits = [f"{k}: {esc(b.get(k, ''))} → {esc(n.get(k, ''))}" for k in ("severity", "status", "verdict") if n and b.get(k) != n.get(k) and (b.get(k) or n.get(k))]
+        note = f'<br><span class="tag">{"; ".join(bits)}</span>' if bits else ""
+        return [f'<span class="pill {pill[c["verdict"]]}">{esc(word[c["verdict"]])}</span>', f'{esc(c["where"])}<br><b>{esc(c["label"])}</b>',
+                esc(b.get("statement", "")), now + note, rich(c["reason"])]
+
+    rows = [row(c) for c in vf["changes"] if c["verdict"] != "unverifiable"]
+    unverified = [c for c in vf["changes"] if c["verdict"] == "unverifiable"]
+    skipped = ""
+    if vf["not_checked"]:
+        skipped = (f' {vf["not_checked"]} claims were not checked'
+                   + (f' ({vf["batches_failed"]} verification sessions failed)' if vf["batches_failed"] else "")
+                   + (f', {vf["left_out"]} of them over the limit' if vf["left_out"] else "") + ".")
+    unverified_html = (f'<h3>Could not be verified</h3>{_table(["Where", "Claim", "Why"], [[esc(c["where"]), esc(c["before"].get("statement", "")), rich(c["reason"])] for c in unverified])}'
+                       if unverified else "")
+    return (f'<section id="verification"><h2>{title}</h2>'
+            f'<p>After the scouts finished, {vf["checked"]} of {vf["claims"]} claims of this briefing were checked again, each by a new Claude session without the scouts\' context '
+            f'(<code>--verification-run</code>): <b>{vf["confirmed"]}</b> confirmed, <b>{vf["corrected"]}</b> corrected, <b>{vf["refuted"]}</b> removed because the code '
+            f'shows otherwise, <b>{vf["unverifiable"]}</b> could not be verified from the repository.{skipped} The corrections are already applied everywhere in this report and '
+            f'the ratings were derived again from the corrected findings. Section summaries and the overview text were written before the corrections and can still describe a removed finding.</p>'
+            f'{_table(["Outcome", "Where", "Was", "Now", "Why"], rows, "Nothing had to be corrected.")}{unverified_html}</section>')
+
+
 def render_html(a: dict, meta: dict) -> str:
     repo, ov, arch = a["repo"], a["overview"], a["architecture"]
     facts = [("Scope", meta.get("scope", "")), ("Kind", repo["kind"]), ("Commits", f"{repo['commits']:,}" if isinstance(repo["commits"], int) else ""),
@@ -1331,7 +1382,7 @@ def render_html(a: dict, meta: dict) -> str:
                    for r in sorted(a["recommendations"], key=lambda r: prio[r["priority"]])) or '<li class="n">None.</li>'
 
     issues_href = esc(meta["issues_file"]) if meta.get("issues_file") else ""
-    toc = "".join(f'<a href="#{sid}">{title}</a>' for sid, title in SECTIONS)
+    toc = "".join(f'<a href="#{sid}">{title}</a>' for sid, title in SECTIONS if sid != "verification" or a.get("verification"))
     if issues_href:
         toc = f'<a href="{issues_href}" class="issues-link">All issues ›</a>' + toc
     issues_link_html = (f'<p>Every concern, gap and violation as one prioritised list, security and data isolation first: '
@@ -1642,6 +1693,9 @@ def render_html(a: dict, meta: dict) -> str:
             f'{STATUS_ICON["n/a"]} public by design. The search and the status filter above apply to these tables.</p>{gap}'
             f'<div class="grid g2"><div>{tally}</div></div>{code_table}<h3>All endpoints</h3>{ep_table}</section>')
 
+    vf = a.get("verification") or {}
+    verification_html = verification_section(vf, SECTIONS[14][1]) if vf else ""
+
     cli_note = (" The specialists could also query the repository's forge, Azure (management plane only) and Helm with the read-only <code>gh</code>, <code>glab</code>, <code>az</code> and <code>helm</code> CLIs using your logged-in credentials; secrets, keys, tokens, logs and data-plane access are blocked. Evidence marked <b>live</b> reflects those systems at generation time, not the repository snapshot."
                 if meta.get("cli") else "")
 
@@ -1744,10 +1798,12 @@ def render_html(a: dict, meta: dict) -> str:
 <div class="callout info"><b>Recommendations</b><ol>{recs}</ol></div>
 </section>
 
+{verification_html}
+
 <section id="method">
 <h2>Method</h2>
 <footer>
-<p>Generated {esc(meta["generated"])} by headless Claude (<code>claude -p</code>{", model " + esc(meta["model"]) if meta.get("model") else ""}) running {len(SCOUTS)} specialist scouts in parallel (the <code>{PLUGIN_NAME}</code> agents), each read-only: file inspection and read-only <code>git</code> commands, nothing executed from the repository.{cli_note} Anything that cannot be determined from the repository alone (production topology, cloud console settings, real traffic and data volume) is marked <b>?</b> rather than guessed. Ratings (1 to 5) describe what the repository shows, not the running system. This is an AI-made briefing of a repository snapshot: verify findings before acting on them.</p>
+<p>Generated {esc(meta["generated"])} by headless Claude (<code>claude -p</code>{", model " + esc(meta["model"]) if meta.get("model") else ""}) running {len(SCOUTS)} specialist scouts in parallel (the <code>{PLUGIN_NAME}</code> agents), each read-only: file inspection and read-only <code>git</code> commands, nothing executed from the repository.{cli_note} Anything that cannot be determined from the repository alone (production topology, cloud console settings, real traffic and data volume) is marked <b>?</b> rather than guessed. Ratings (1 to 5) describe what the repository shows, not the running system. This is an AI-made briefing of a repository snapshot: verify findings before acting on them.{" The claims were checked a second time in fresh sessions (see Verification)." if vf else ""}</p>
 </footer>
 </section>
 </main>
@@ -1798,6 +1854,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--max-endpoints", type=int, default=600, help="audit at most this many endpoints (default 600); the rest is listed as not audited")
     ap.add_argument("--no-cli", action="store_true",
                     help="do not let the scouts query GitHub, GitLab, Azure or Helm with gh, glab, az and helm (default: use whichever is installed)")
+    ap.add_argument("--verification-run", action="store_true",
+                    help="after the briefing is complete, check its claims in fresh Claude sessions (new context, repository read again, trying to disprove each claim) "
+                         "and correct or remove what does not hold, in every artifact; adds a Verification section. Also works with --from-json")
+    ap.add_argument("--verify-model", help="model alias or id for the verification sessions (default: --model)")
+    ap.add_argument("--verify-batch", type=int, default=10, help="claims per verification session (default 10)")
+    ap.add_argument("--verify-max-claims", type=int, default=150, help="verify at most this many claims, most serious first (default 150)")
     ap.add_argument("--dump-raw", help="directory for the raw `claude -p` output of every scout attempt (for debugging)")
     ap.add_argument("--from-json", help="skip Claude: render HTML from a previously saved --json file")
     args = ap.parse_args(argv)
@@ -1822,6 +1884,20 @@ def main(argv: list[str] | None = None) -> int:
         except RuntimeError as e:
             print(f"error: {e}", file=sys.stderr)
             return 1
+
+    if args.verification_run:
+        root, _ = resolve_scope(repo, args.scope or "")
+        print(f"Verification run: {len(scout_verify.collect(raw))} claims to check against {root}", file=sys.stderr)
+        vs = scout_verify.verify(raw, root, run_claude, READ_ONLY_TOOLS, model=args.verify_model or args.model, max_turns=args.max_turns, timeout=args.timeout,
+                                 jobs=args.jobs, batch_size=args.verify_batch, max_claims=args.verify_max_claims,
+                                 instructions=(PLUGIN_DIR / "verify.md").read_text(encoding="utf-8"),
+                                 dump_dir=Path(args.dump_raw) if args.dump_raw else None, say=lambda m: print(m, file=sys.stderr, flush=True))
+        # corrections can change which file paths are cited: look them up again on the corrected briefing
+        raw["evidence_check"] = scout_quality.validate_evidence(raw, scout_facts.tracked_files(repo), [root, repo])
+        info["cost_usd"] = info.get("cost_usd", 0.0) + vs["cost_usd"]
+        info["verification"] = vs
+        print(f"Verification: {vs['confirmed']} confirmed, {vs['corrected']} corrected, {vs['refuted']} removed, {vs['unverifiable']} unverifiable, "
+              f"{vs['not_checked']} not checked.", file=sys.stderr)
 
     briefing = normalize(raw)
     if args.json_out:

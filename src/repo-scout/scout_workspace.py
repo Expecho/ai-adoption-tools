@@ -147,6 +147,7 @@ def main() -> int:
     ap.add_argument("--force", action="store_true", help="scout again even when a report exists")
     ap.add_argument("--no-endpoint-audit", action="store_true")
     ap.add_argument("--no-cli", action="store_true")
+    ap.add_argument("--verification-run", action="store_true", help="verify every report in fresh sessions and correct it (see repo_scout.py)")
     ap.add_argument("--model")
     args = ap.parse_args()
 
@@ -162,7 +163,7 @@ def main() -> int:
     out_dir = Path(args.out) if args.out else Path(f"repo-scout-{slug(root.name)}")
     out_dir.mkdir(parents=True, exist_ok=True)
     passthrough = ["--jobs", str(args.jobs)]
-    for flag, on in (("--no-endpoint-audit", args.no_endpoint_audit), ("--no-cli", args.no_cli)):
+    for flag, on in (("--no-endpoint-audit", args.no_endpoint_audit), ("--no-cli", args.no_cli), ("--verification-run", args.verification_run)):
         if on:
             passthrough.append(flag)
     if args.model:

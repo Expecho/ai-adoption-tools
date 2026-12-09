@@ -289,6 +289,14 @@ def to_markdown(a: dict, meta: dict | None = None) -> str:
                                                for e in sorted(sp["endpoints"], key=lambda e: rank[e["verdict"]])])]
 
     order = {"high": 0, "medium": 1, "low": 2}
+    vf = a.get("verification") or {}
+    if vf:
+        md += ["## Verification", "", f"{vf['checked']} of {vf['claims']} claims were checked again in fresh sessions: {vf['confirmed']} confirmed, {vf['corrected']} corrected, "
+               f"{vf['refuted']} removed, {vf['unverifiable']} could not be verified. The corrections are applied in this document.", ""]
+        shown = [c for c in vf["changes"] if c["verdict"] != "unverifiable"]
+        if shown:
+            md += [_table(["Outcome", "Where", "Was", "Now", "Why"], [[{"corrected": "corrected", "refuted": "removed"}[c["verdict"]], f"{c['where']}: {c['label']}", c["before"].get("statement", ""),
+                                                                      c["after"].get("statement", "") or "removed", c["reason"]] for c in shown])]
     md += ["## Risks and recommendations", "", "### Risks", ""] + [f"{n}. **{r['severity']}** {r['title']}: {r['detail']}" for n, r in enumerate(sorted(a["risks"], key=lambda r: order[r["severity"]]), 1)]
     md += ["", "### Recommendations", ""] + [f"{n}. **{r['priority']}** {r['title']}: {r['detail']}" for n, r in enumerate(sorted(a["recommendations"], key=lambda r: order[r["priority"]]), 1)]
     md += ["", "---", "", f"Generated {meta.get('generated', '')} by repo scout (headless Claude, read-only scouts). Ratings are derived from the findings and describe what the "
